@@ -1,0 +1,1667 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>souldew player</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #game { position: absolute; inset: 0; }
+  /* hide EmulatorJS chrome – the app draws its own console UI */
+  .ejs_context_menu, .ejs_menu_bar, .ejs_virtualGamepad_parent, .ejs_message, .ejs_popup_container { display: none !important; }
+  .ejs_canvas { image-rendering: pixelated; }
+  /* the RetroArch core hides the cursor over the canvas (inline cursor:none) – keep it visible for DS touch */
+  .ejs_canvas, .ejs_canvas_parent { cursor: default !important; }
+  /* browsers keep audio – and with it the core – asleep until the first click into the frame */
+  #tap { position: absolute; inset: 0; z-index: 50; display: grid; place-items: center; background: #000a; border: 0; cursor: pointer; font: 600 15px/1.3 system-ui, sans-serif; color: #ebe6da; }
+  #tap span { padding: 10px 18px; border-radius: 999px; background: #18171cee; border: 1px solid #ffffff22; }
+</style>
+</head>
+<body>
+<div id="game"></div>
+<script>
+// Hosted inside the Play view (same origin). Boots EmulatorJS for one ROM and exposes a small
+// control/memory API on window.__emu. The parent page drives it; nothing here talks to the network
+// except fetching the ROM, the cores and the save file from the local server.
+(function () {
+  // The core asks for a screen wake lock, which Electron refuses (the app keeps the display awake itself while a game
+  // runs, electron/main.mjs). Hand it a stand-in lock instead of an unhandled rejection in the console.
+  if (navigator.wakeLock?.request) {
+    const request = navigator.wakeLock.request.bind(navigator.wakeLock);
+    navigator.wakeLock.request = (...args) => request(...args).catch(() => ({
+      type: 'screen', released: false, onrelease: null, release: () => Promise.resolve(), addEventListener() {}, removeEventListener() {},
+    }));
+  }
+  const q = new URLSearchParams(location.search);
+
+  // ---- the game clock (shared/clock.mjs) ---------------------------------------------------------------------------
+  // ?clock=<minutes>: the game's clock at the computer's time plus that. The cores (melonDS, mGBA) ask the
+  // page's clock for the time (Emscripten: Date.now() / new Date()) whenever the game reads its clock – so this frame's
+  // clock runs that much ahead (or behind), and a loaded save state comes up at "now + offset" too. Only the time of day
+  // moves: every difference between two readings (the pacing uses performance.now() anyway) stays what it was.
+  {
+    const offset = (Number(q.get('clock')) || 0) * 60000;
+    if (offset && Math.abs(offset) <= 400 * 86400000) {
+      const RealDate = Date;
+      const now = () => RealDate.now() + offset;
+      window.Date = new Proxy(RealDate, {
+        construct: (T, args, nt) => Reflect.construct(T, args.length ? args : [now()], nt),
+        apply: () => new RealDate(now()).toString(),
+        get: (T, p, r) => (p === 'now' ? now : Reflect.get(T, p, r)),
+      });
+    }
+  }
+
+  // ---- frame pacing (lib/pacer.mjs) -------------------------------------------------------------------
+  // RetroArch's own timing sleeps on setTimeout, which a coarse system timer (Windows) stretches – fast-forward capped
+  // near 2×, stalls at 1×. Its audio sync and fast-forward limit are off (raCfg below); the core's requests for its next
+  // main-loop step land here and the pacer runs them from the display's frames. The module is loaded before EmulatorJS
+  // (see the end of this script); anything asking before that waits in `early`.
+  const RUNNER = 'MainLoop_runner'; // Emscripten's main-loop step (both its rAF and its setImmediate scheduler run it)
+  const PACE_FPS = 60; // = lib/pacer.mjs PACE_FPS, the rate RetroArch makes its sound for (video_refresh_rate)
+  let pacer = null;
+  let fallback = false;
+  const early = { step: null };
+  const toPacer = (cb) => (pacer ? pacer.request(cb) : fallback ? nativeRaf(cb) : (early.step = cb));
+  const nativeRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = function (cb) {
+    if (cb?.name !== RUNNER) return nativeRaf(cb);
+    toPacer(cb);
+    return 0;
+  };
+  // Browsers have no setImmediate – Emscripten looks for one when the core switches to fast-forward. Anything else that
+  // asks gets a real one (a message round trip).
+  {
+    const ch = new MessageChannel();
+    const later = [];
+    ch.port1.onmessage = () => later.shift()?.();
+    window.setImmediate = function (cb, ...args) {
+      if (cb?.name === RUNNER) return toPacer(cb), 0;
+      later.push(() => cb(...args));
+      ch.port2.postMessage(0);
+      return 0;
+    };
+  }
+  let fullTurbo = q.get('fullturbo') !== '0'; // Settings › "Full-power turbo" (play.mjs: ?fullturbo=0, __emu.setFullTurbo)
+  const pacerReady = import('/lib/pacer.mjs').then(({ Pacer, soundRate }) => {
+    // the sound's rate (see "audio_out_rate" below) – set before EmulatorJS starts and the core makes its AudioContext
+    outRate = soundRate(deviceRate);
+    ctxRate = outRate && outRate !== Math.round(deviceRate) ? outRate : 0;
+    pacer = new Pacer({ fps: PACE_FPS });
+    pacer.full = fullTurbo;
+    if (early.step) pacer.request(early.step);
+    // Full-power turbo (lib/pacer.mjs): the rest of a display frame's share runs in slices, each as a task of the lowest
+    // priority – whatever the page has to do (input, the live reader, sync, the app's own updates) goes first, the
+    // core takes what is left. No timer is involved. Measured with HeartGold at 4× on an M1: tasks of the app page waited
+    // 13.6 ms (95th percentile) with "background" slices, 52 ms with plain message round trips (the fallback).
+    const more = new MessageChannel();
+    let queued = false;
+    const slice = () => {
+      queued = false;
+      pacer.slice(performance.now());
+      carryOn();
+    };
+    const carryOn = () => {
+      if (queued || !pacer.pending(performance.now())) return;
+      queued = true;
+      if (globalThis.scheduler?.postTask) scheduler.postTask(slice, { priority: 'background' });
+      else more.port2.postMessage(0);
+    };
+    more.port1.onmessage = slice;
+    const tick = (now) => {
+      nativeRaf(tick);
+      pacer.tick(now);
+      carryOn();
+    };
+    nativeRaf(tick);
+    // No display frames (a hidden page, a minimised window): keep fast-forward going from a timer, as before.
+    setInterval(() => {
+      const now = performance.now();
+      if (now - pacer.last > 120) {
+        pacer.tick(now);
+        carryOn();
+      }
+    }, 25);
+  });
+
+  // Game Boy / Game Boy Color on mGBA (MPL-2.0), as the GBA – until 3.0.1 on Gambatte, which is GPL-2.0-only and can't
+  // share one program with the GPL-3.0 RetroArch every EmulatorJS core is linked with. What changed with it: the Game
+  // Boy's model comes from the cartridge (gbModel below), the cartridge clock travels in the battery save (gbClock
+  // below), Gambatte's save states stay where they are (they load only into Gambatte – the play view says so).
+  const CORE = { nds: 'melonds', gba: 'mgba', gbc: 'mgba', gb: 'mgba' };
+  const system = q.get('system');
+  window.EJS_player = '#game';
+  window.EJS_pathtodata = '/vendor/emulatorjs/';
+  window.EJS_core = q.get('core') || CORE[system] || system;
+  window.EJS_gameUrl = q.get('rom');
+  window.EJS_gameName = q.get('name') || 'game';
+  window.EJS_startOnLoaded = true;
+  window.EJS_CacheLimit = 0;            // don't keep a second copy of the ROM in IndexedDB
+  window.EJS_disableLocalStorage = true; // our options win over settings remembered by EmulatorJS
+  // Multi-threaded cores whenever the page may use threads (the server sends cross-origin isolation headers):
+  // they don't make the DS cores faster, though (HeartGold in town with DeSmuME: ~10 ms per frame on an M1 with and
+  // without – the emulated CPUs run on one thread either way, lib/reach.mjs). ?threads=0 forces the single-threaded core.
+  window.EJS_threads = q.get('threads') !== '0' && !!self.crossOriginIsolated;
+  window.EJS_language = 'en-US';
+  window.EJS_disableAutoLang = true;
+  window.EJS_volume = Number(q.get('volume') || 0.6);
+  window.EJS_color = '#7f9ddb';
+  window.EJS_backgroundColor = '#000';
+  window.EJS_Buttons = {
+    playPause: false, restart: false, mute: false, settings: false, fullscreen: false, saveState: false, loadState: false,
+    screenRecord: false, gamepad: false, cheat: false, volume: false, saveSavFiles: false, loadSavFiles: false, quickSave: false,
+    quickLoad: false, screenshot: false, cacheManager: false, exitEmulation: false, netplay: false, diskButton: false,
+  };
+  window.EJS_defaultOptions = {
+    melonds_screen_layout: q.get('layout') || 'Top/Bottom',
+    melonds_touch_mode: 'Touch', // click = tap at that spot (default "Mouse" moves a relative cursor)
+    desmume_screens_layout: q.get('dlayout') || 'top/bottom',
+    desmume_pointer_type: 'touch', // click = tap at that spot
+    desmume_pointer_mouse: 'enabled',
+    // Bus-level timing costs ~10–15 % CPU in WASM and HGSS/BW don't need it; frameskip starts at 0 and the
+    // page raises it only when this computer can't hold 60 fps (see the speed check in play.mjs); fast-forward sets its
+    // own (applySkip below).
+    desmume_advanced_timing: 'disabled',
+    lockMouse: 'disabled', // melonDS/DeSmuME report supportsMouse → EmulatorJS would pointer-lock on every click
+    // the keyboard stays EmulatorJS' 12 game buttons only: with direct input the core's own RetroArch hotkeys (F1 menu,
+    // Space fast-forward, P pause, H reset …) would act on keys the player gave to a game button or a shortcut
+    keyboardInput: 'disabled',
+    altKeyboardInput: 'disabled',
+    'save-save-interval': '15',
+    // Game Boy games on mGBA: no Super Game Boy frame around the picture (Red and Blue are Super Game Boy games); the
+    // model is set per cartridge before the core starts (gbModel)
+    mgba_sgb_borders: 'OFF',
+  };
+  // No pointer lock at all in here (EmulatorJS' canvas click handler, RetroArch's mouse grab): the mouse must
+  // stay free so a click outside the game works and DS touch uses absolute coordinates.
+  Element.prototype.requestPointerLock = function () {};
+  document.addEventListener('pointerlockchange', () => document.pointerLockElement && document.exitPointerLock());
+  const E = () => window.EJS_emulator;
+  const GM = () => E() && E().gameManager;
+  // The console the running core emulates: EmulatorJS names it after the core ("gba" for mGBA) – a Game Boy game on mGBA
+  // is still a Game Boy ('gb', for Game Boy Color games too, as with Gambatte before).
+  const gbOnMgba = () => (system === 'gb' || system === 'gbc') && window.EJS_core === 'mgba';
+  const emuSystem = () => (gbOnMgba() ? 'gb' : E()?.getCore(true));
+
+  // RetroArch settings EmulatorJS has no option for, appended to the retroarch.cfg it writes at boot. Fast-forward plays
+  // the classic sound – the song at normal pitch in pieces, skipping ahead (RetroArch drops what doesn't fit) – and the
+  // turbo mixer plays the music recorded at 1× over it (see TurboMixer.skip); frames fast-forward would throw away
+  // aren't drawn (fastforward_frameskip – measured with mGBA: 56–60 pictures a second at 4× and at "Max", 750 frames).
+  // Until 2.2 every core but DeSmuME played its sound sped up (audio_fastforward_speedup) and the mixer
+  // slowed it back down. Paced from the display (below), that sound is no longer usable: RetroArch speeds each flush
+  // up by the time between frames, and with several frames in one display frame it came out chopped (mGBA test tune,
+  // 48 kHz: 2.2 ms pieces, 1.5 ms of zeros between them, 37 % of the sound) or at a pitch jumping between 1× and ~8×
+  // (96 kHz) – slowed down, the turbo music sounded fast and garbled. Without the speed-up it is the clean song at
+  // normal pitch at every speed, 4× and "Max" alike (measured at 48 and 96 kHz: no holes, every note at its pitch).
+  const FF_SKIP = true;
+  // Pacing (see "frame pacing" above): no audio sync and no fast-forward limit inside RetroArch – the pacer runs the
+  // frames, RetroArch's rate control keeps the sound in step (later lines win over EmulatorJS' own). Its sound is made
+  // at the rate of its AudioContext, so the browser doesn't resample each 2.9 ms OpenAL buffer on its own (44.1 kHz
+  // buffers in a 48 kHz context – the usual case on Windows). That rate is the sound card's up to 48 kHz and 48 kHz
+  // above it (lib/pacer.mjs soundRate – a card at 96 kHz doubled the mixer's work for nothing); the AudioContexts the
+  // core makes get it below. 128 ms of buffer (EmulatorJS: 64) is RetroArch's own default for this OpenAL driver: half
+  // of it is the cushion when the page is busy for a moment.
+  const NativeAudioContext = window.AudioContext;
+  const deviceRate = (() => {
+    try {
+      const ac = new NativeAudioContext();
+      const r = ac.sampleRate;
+      ac.close().catch(() => {});
+      return r;
+    } catch {
+      return 0;
+    }
+  })();
+  let outRate = 0; // soundRate(deviceRate), once lib/pacer.mjs is loaded (before EmulatorJS starts)
+  let ctxRate = 0; // the rate asked of the core's AudioContexts (0: the card's own)
+  if (NativeAudioContext) {
+    window.AudioContext = function AudioContext(opts) {
+      if (ctxRate && !opts?.sampleRate) {
+        try {
+          return noteContext(new NativeAudioContext({ ...opts, sampleRate: ctxRate }));
+        } catch {
+          ctxRate = 0; // refused: the card's own rate (the browser then resamples each OpenAL buffer, as before 2.2)
+        }
+      }
+      return noteContext(new NativeAudioContext(opts));
+    };
+    window.AudioContext.prototype = NativeAudioContext.prototype;
+  }
+  // Every AudioContext the core makes (Emscripten's OpenAL makes a new one whenever RetroArch re-inits its sound – a lost
+  // graphics context, a DS layout change – and never closes the old one), for "Save diagnostics": when it came, its
+  // state changes, when it was closed. The events go into the music log (onAudioEvent, below).
+  const contexts = [];
+  const ctxInfo = new WeakMap();
+  let ctxIds = 0;
+  function noteContext(ac) {
+    try {
+      const info = { id: ++ctxIds, ac, rate: ac.sampleRate, born: Math.round(performance.now()), feeds: [], closedAt: null };
+      ctxInfo.set(ac, info);
+      contexts.push(info);
+      if (contexts.length > 12) contexts.splice(0, contexts.length - 12);
+      ac.addEventListener?.('statechange', () => {
+        if (ac.state === 'closed' && info.closedAt == null) info.closedAt = Math.round(performance.now());
+        window.__audioEvent?.({ type: 'ctx', ctx: info.id, state: ac.state, rate: info.rate });
+      });
+      setTimeout(() => window.__audioEvent?.({ type: 'ctx', ctx: info.id, state: ac.state, rate: info.rate, created: true }), 0);
+    } catch {
+      // diagnostics only
+    }
+    return ac;
+  }
+  const AUDIO_LATENCY = 128;
+  const raCfg = () => [
+    `audio_fastforward_speedup = "${FF_SKIP ? 'false' : 'true'}"`,
+    'fastforward_frameskip = "true"',
+    'fastforward_ratio = "0.000000"',
+    'audio_sync = "false"',
+    'audio_rate_control = "true"',
+    `audio_latency = "${AUDIO_LATENCY}"`,
+    `video_refresh_rate = "${PACE_FPS}.000000"`,
+    outRate ? `audio_out_rate = "${outRate}"` : '',
+  ].filter(Boolean).join('\n') + '\n';
+  let gmClass;
+  Object.defineProperty(window, 'EJS_GameManager', {
+    configurable: true,
+    get: () => gmClass,
+    set(C) {
+      gmClass = C;
+      const base = C?.prototype?.getRetroArchCfg;
+      if (base && !base.patched) {
+        // replace EmulatorJS' lines for the same keys: with a key twice in the file RetroArch keeps the first
+        const key = (l) => l.split('=')[0].trim();
+        C.prototype.getRetroArchCfg = function () {
+          const cfg = raCfg();
+          const ours = new Set(cfg.split('\n').map(key).filter(Boolean));
+          return `${base.call(this).split('\n').filter((l) => !ours.has(key(l))).join('\n')}\n${cfg}`;
+        };
+        C.prototype.getRetroArchCfg.patched = true;
+      }
+    },
+  });
+
+  // Battery save from the app (?save=<url>) goes into the core's save folder before the ROM boots, so
+  // the game starts with it like a real cartridge (loading it into a running core needs a reset).
+  const SAVE_DIRS = { melonds: 'melonDS', mgba: 'mGBA', gambatte: 'Gambatte', desmume: 'DeSmuME', desmume2015: 'DeSmuME 2015' };
+  const isDsv = () => /^desmume/.test(window.EJS_core);
+  // DeSmuME keeps battery saves as .dsv: the raw data plus a footer naming the chip. The app always
+  // stores the raw .sav, so convert on the way in and out.
+  const DSV_TXT = new TextEncoder().encode('|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:');
+  const DSV_COOKIE = new TextEncoder().encode('|-DESMUME SAVE-|');
+  const DSV_CHIPS = { 0x200: [1, 1], 0x2000: [2, 2], 0x8000: [4, 2], 0x10000: [3, 2], 0x40000: [5, 3], 0x80000: [6, 3], 0x100000: [7, 3] }; // size → [type, address bytes]
+  // DeSmuME counts a save only up to the highest byte the game has written so far (a fresh HeartGold save: 256 KB + 1),
+  // the cartridge chip is always one of the sizes above – the rest of it reads as erased flash (0xFF).
+  const chipSize = (n) => Object.keys(DSV_CHIPS).map(Number).find((c) => c >= n) || n;
+  function padChip(raw, size = chipSize(raw.length)) {
+    if (raw.length >= size) return raw;
+    const out = new Uint8Array(size).fill(0xff);
+    out.set(raw);
+    return out;
+  }
+  function toDsv(raw) {
+    raw = padChip(raw);
+    const [type, addr] = DSV_CHIPS[raw.length] || [0, 0];
+    const out = new Uint8Array(raw.length + DSV_TXT.length + 24 + DSV_COOKIE.length);
+    out.set(raw, 0);
+    out.set(DSV_TXT, raw.length);
+    const dv = new DataView(out.buffer);
+    [raw.length, raw.length, type, addr, raw.length, 0].forEach((v, i) => dv.setUint32(raw.length + DSV_TXT.length + i * 4, v, true));
+    out.set(DSV_COOKIE, out.length - DSV_COOKIE.length);
+    return out;
+  }
+  function fromDsv(bytes) {
+    const tail = bytes.length - DSV_COOKIE.length;
+    // no footer = DeSmuME hasn't written a real save yet (fresh game) – there is nothing to keep
+    if (tail < 24 || !DSV_COOKIE.every((b, i) => bytes[tail + i] === b)) return null;
+    // footer: actual size, padded size, chip type, address bytes, chip size, version
+    const dv = new DataView(bytes.buffer, bytes.byteOffset);
+    const [size, pad, mem] = [0, 4, 16].map((o) => dv.getUint32(tail - 24 + o, true));
+    const region = tail - 24 - DSV_TXT.length;
+    const want = Math.max(size, pad, DSV_CHIPS[mem] ? mem : 0);
+    return padChip(bytes.slice(0, Math.min(want, region)), chipSize(want));
+  }
+  const saveUrl = q.get('save');
+  const savePromise = !saveUrl ? Promise.resolve(null) : fetch(saveUrl).then((r) => {
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.arrayBuffer().then((b) => new Uint8Array(b));
+  });
+  const romBase = new URL(window.EJS_gameUrl, location.href).pathname.split('/').pop().replace(/\.[^.]+$/, '');
+  let bootSave = saveUrl ? 'pending' : 'none'; // → 'loaded' | 'none' | 'failed' | 'missed'
+  let bootSavePath = null;
+  // Runs right before EmulatorJS fetches the ROM, i.e. after its file system exists and before the core starts.
+  // Hooked on the class itself as soon as emulator.min.js defines it: the 'ready' event can fire too late when
+  // the core comes from the browser cache.
+  let EJSClass;
+  Object.defineProperty(window, 'EmulatorJS', {
+    configurable: true,
+    get: () => EJSClass,
+    set(cls) {
+      EJSClass = cls;
+      const downloadRom = cls.prototype.downloadRom;
+      cls.prototype.downloadRom = async function () {
+        await beforeRom(this.gameManager);
+        return downloadRom.call(this);
+      };
+      // Offline only: no version check against cdn.emulatorjs.org (it runs on every localhost page) and no
+      // "core missing locally → fetch it from the CDN" fallback. The page's CSP blocks both anyway.
+      cls.prototype.checkForUpdates = function () {};
+      const downloadFile = cls.prototype.downloadFile;
+      cls.prototype.downloadFile = function (path, ...rest) {
+        try {
+          if (typeof path === 'string' && /^https?:/i.test(path) && new URL(path).origin !== location.origin) return Promise.resolve(-1);
+        } catch (err) { /* not a URL – local path */ }
+        return downloadFile.call(this, path, ...rest);
+      };
+    },
+  });
+  async function beforeRom(gm) {
+    // RetroArch draws its own notices ("Fast-Forward.", "Saved state …") into the picture – the app shows
+    // its own. The config is read when the core starts, right after this.
+    try {
+      const cfg = '/home/web_user/.config/retroarch/retroarch.cfg';
+      const text = new TextDecoder().decode(gm.FS.readFile(cfg));
+      gm.FS.writeFile(cfg, `${text}video_font_enable = "false"\nmenu_enable_widgets = "false"\nnotification_show_fast_forward = "false"\n`);
+    } catch (err) {
+      console.warn('retroarch.cfg not patched', err);
+    }
+    let clock = null; // a Game Boy clock cartridge's clock, from the save
+    const dir = `/data/saves/${SAVE_DIRS[window.EJS_core] || window.EJS_core}`;
+    // (a Game Boy game on mGBA: under the name RetroArch looks for, .srm – it loads the save and the clock next to it
+    // (.rtc) before the core starts, and mGBA reads the cartridge clock only then; the other cores' saves arrive through
+    // the play view's loadSave, a restart)
+    bootSavePath = `${dir}/${romBase}.${isDsv() ? 'dsv' : gbOnMgba() ? 'srm' : 'sav'}`;
+    try {
+      let bytes = await savePromise;
+      if (gb.clock && bytes?.length) ({ sram: bytes, clock } = gb.lib.splitClock(bytes));
+      if (bytes?.length) {
+        mkdirs(gm, dir);
+        gm.FS.writeFile(bootSavePath, isDsv() ? toDsv(bytes) : bytes);
+        bootSave = 'loaded';
+      } else if (saveUrl) {
+        // no save on disk → don't boot with a stale copy EmulatorJS kept in IndexedDB
+        try { gm.FS.unlink(bootSavePath); } catch (err) { /* none */ }
+        bootSave = 'none';
+      }
+    } catch (err) {
+      console.warn('save preload failed', err);
+      bootSave = 'failed';
+    }
+    if (gb.clock) bootClock(gm, clock);
+  }
+  function mkdirs(gm, dir) {
+    try { gm.FS.mkdirTree ? gm.FS.mkdirTree(dir) : gm.FS.mkdir(dir); } catch (err) { /* exists */ }
+  }
+
+  // ---- the Game Boy on mGBA: model and cartridge clock (lib/gbclock.mjs) -------------------------------------------
+  // Read before EmulatorJS starts (see the end of this script): the cartridge's header picks the model (Gambatte's
+  // "Auto": a Game Boy Color for its games, the original Game Boy for the rest) and tells a clock cartridge (Gold,
+  // Silver, Crystal). Its clock lives next to the save in RetroArch's .rtc – the 48-byte footer souldew keeps at the
+  // end of the battery save, so the save carries it (and the fast player's clock comes over, and back).
+  const gb = { lib: null, clock: false, from: null };
+  const gbReady = !gbOnMgba() ? Promise.resolve() : Promise.all([
+    import('/lib/gbclock.mjs'),
+    fetch(window.EJS_gameUrl).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => (b ? new Uint8Array(b, 0, Math.min(b.byteLength, 0x150)) : null)).catch(() => null),
+  ]).then(([lib, header]) => {
+    gb.lib = lib;
+    gb.clock = lib.hasClock(header);
+    window.EJS_defaultOptions.mgba_gb_model = lib.gbModel(header);
+    // a Game Boy Color game's colours as its screen showed them (Gambatte's default, the fast player's SameBoy too);
+    // the original Game Boy's grey stays as it is
+    window.EJS_defaultOptions.mgba_color_correction = 'Auto';
+  });
+  /** mGBA's Game Boy state (after RetroArch's 16-byte container when there is one): it starts with 0x0040xxxx. */
+  function mgbaGbState(u8) {
+    const o = u8?.length > 16 && String.fromCharCode(...u8.subarray(0, 7)) === 'RASTATE' ? 16 : 0;
+    return !!u8 && u8.length > o + 4 && u8[o + 2] === 0x40 && u8[o + 3] === 0x00;
+  }
+  const rtcPath = (savePath) => savePath.replace(/\.[^./]+$/, '.rtc');
+  const nowSec = () => Math.floor(Date.now() / 1000); // (the game clock setting moves the page's clock: the clock follows it)
+  function readFile(gm, path) {
+    try {
+      return gm.FS.analyzePath(path).exists ? gm.FS.readFile(path) : null;
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * The clock the core starts with: the one in the save; else the one this player kept (a save of a game played here
+   * before the clock was in it); else Gambatte's (the player until 3.0.1 – its file stays as it is); else day 0 from now,
+   * as the fast player gives a save without one. Never the 0xFF of an empty cartridge: mGBA would read a stopped clock.
+   */
+  function bootClock(gm, clock) {
+    try {
+      const path = rtcPath(bootSavePath);
+      mkdirs(gm, path.slice(0, path.lastIndexOf('/')));
+      if (!clock && bootSave === 'none') clock = gb.lib.freshClock(nowSec()); // a new game: a new cartridge's clock
+      let from = clock ? 'save' : null;
+      if (!clock && gb.lib.saneClock(readFile(gm, path))) from = 'kept';
+      if (!from) {
+        clock = gb.lib.gambatteClock(readFile(gm, `/data/saves/${SAVE_DIRS.gambatte}/${romBase}.rtc`), nowSec());
+        from = clock ? 'gambatte' : 'fresh';
+        if (!clock) clock = gb.lib.freshClock(nowSec());
+      }
+      if (clock) gm.FS.writeFile(path, clock);
+      gb.from = from;
+    } catch (err) {
+      console.warn('cartridge clock not set', err);
+    }
+  }
+  /** The battery save as souldew keeps it: the cartridge RAM, plus the clock footer for a clock cartridge. */
+  function withGbClock(sram) {
+    if (!gb.clock || !sram) return sram;
+    return gb.lib.withClock(sram, readFile(GM(), rtcPath(GM().getSaveFilePath())));
+  }
+  const heap = () => GM().Module.HEAPU8;
+
+  function indexOfBytes(hay, needle, from = 0) {
+    const n0 = needle[0];
+    const nl = needle.length;
+    const end = hay.length - nl;
+    for (let i = hay.indexOf(n0, from); i !== -1 && i <= end; i = hay.indexOf(n0, i + 1)) {
+      let k = 1;
+      while (k < nl && hay[i + k] === needle[k]) k++;
+      if (k === nl) return i;
+    }
+    return -1;
+  }
+  function findAll(needle, max = 64, hay = heap()) {
+    const out = [];
+    for (let p = indexOfBytes(hay, needle); p !== -1 && out.length < max; p = indexOfBytes(hay, needle, p + 1)) out.push(p);
+    return out;
+  }
+
+  // ---- locating emulated RAM inside the WASM heap ----------------------------------------
+  const ram = { base: -1, size: 0, system: null, tried: 0 };
+  let ndsHeader = null; // first 0x20 bytes of the ROM – read out of MEMFS once, not on every attempt
+  function locateNds() {
+    // The cartridge header is copied to main RAM at 0x027FFA80 and 0x027FFE00 after boot;
+    // requiring both copies (0x380 apart) rules out the ROM buffer and other header copies.
+    if (!ndsHeader) ndsHeader = GM().FS.readFile('/' + E().fileName).slice(0, 0x20);
+    const hdr = ndsHeader;
+    const hits = findAll(hdr);
+    for (const p of hits) if (p >= 0x3ffe00 && hits.includes(p - 0x380)) return { base: p - 0x3ffe00, size: 0x400000 };
+    return null;
+  }
+  function stateRamSpec(st) {
+    const c = E().getCore();
+    const sys = emuSystem();
+    if (c === 'mgba' && sys === 'gba') return { off: 16 + 0x21000, len: 0x40000, size: 0x48000 };
+    if (c === 'mgba') return { off: 16 + 0x4400, len: 0x8000, size: 0x8000 }; // Game Boy: WRAM, all 8 banks
+    return null;
+  }
+  function locateFromState() {
+    const st = GM().getState();
+    const spec = stateRamSpec(st);
+    if (!spec) return null;
+    const region = st.subarray(spec.off, spec.off + spec.len);
+    const h = heap();
+    for (let off = 0; off + 64 <= region.length; off += 256) {
+      const chunk = region.subarray(off, off + 64);
+      if (new Set(chunk).size < 12) continue;
+      for (const hit of findAll(chunk, 8, h)) {
+        const base = hit - off;
+        let same = true;
+        for (let i = 0; same && i < region.length; i += 1) same = h[base + i] === region[i];
+        if (same) return { base, size: spec.size };
+      }
+    }
+    return null;
+  }
+  function locateRam() {
+    const was = E().paused;
+    if (!was) E().pause(true);
+    let r = null;
+    try {
+      r = emuSystem() === 'nds' ? locateNds() : locateFromState();
+    } catch (e) {
+      r = null;
+    } finally {
+      if (!was) E().play(true);
+    }
+    ram.tried++;
+    if (r) Object.assign(ram, r, { system: emuSystem() });
+    return r;
+  }
+  function toOff(a) {
+    if (ram.system === 'nds') return (a - 0x02000000) & 0x3fffff;
+    if (ram.system === 'gba') return (a >>> 24) === 3 ? 0x40000 + (a & 0x7fff) : a & 0x3ffff;
+    // GB/GBC WRAM: 0xC000–0xCFFF bank 0, 0xD000–0xDFFF bank 1 (Pokémon never switches banks for party data)
+    return a >= 0xc000 && a < 0xe000 ? a - 0xc000 : -1;
+  }
+  /** Read `len` bytes at a console bus address. Returns a copy (safe across heap growth). */
+  function read(addr, len) {
+    if (ram.base < 0) return null;
+    const o = toOff(addr);
+    if (o < 0 || o + len > ram.size) return null;
+    return heap().slice(ram.base + o, ram.base + o + len);
+  }
+  /**
+   * Write bytes at a console bus address (cheats: shared/live/cheats.mjs checks the place first). The core runs on
+   * this thread between animation frames, so a write made in one go lands between two frames like the game's own.
+   */
+  function write(addr, bytes) {
+    // (the bytes come from the app page – another realm, so `instanceof Uint8Array` would say no)
+    if (ram.base < 0 || !ArrayBuffer.isView(bytes)) return false;
+    const o = toOff(addr);
+    if (o < 0 || o + bytes.length > ram.size) return false;
+    heap().set(bytes, ram.base + o);
+    return true;
+  }
+
+  // ---- picture for the partner's mini view ("partner screen") -----------------------------
+  const gameCanvas = () => E()?.canvas || document.querySelector('#game canvas') || null;
+  // The game area inside the canvas: RetroArch letterboxes the picture into the element. The play view
+  // already sizes the iframe to the console's aspect, so this only trims bars (e.g. in fullscreen).
+  let sideBySide = /left/i.test(q.get('layout') || ''); // DS screens next to each other (switchable while playing)
+  const GAME_AR = { gba: 3 / 2, gbc: 10 / 9, gb: 10 / 9 };
+  function gameRect(c) {
+    const ar = system === 'nds' ? (sideBySide ? 512 / 192 : 256 / 384) : GAME_AR[system];
+    let x = 0, y = 0, w = c.width, h = c.height;
+    if (ar && w && h) {
+      if (w / h > ar * 1.02) { const nw = h * ar; x = (w - nw) / 2; w = nw; }
+      else if (w / h < ar / 1.02) { const nh = w / ar; y = (h - nh) / 2; h = nh; }
+    }
+    return { x, y, w, h };
+  }
+  // Pixels at any size (lib/pixelscale.mjs): RetroArch draws into a buffer of the canvas's own size in device pixels,
+  // with hard edges – at an uneven factor some game pixels come out a screen pixel wider than others. The box shrinks
+  // to a whole multiple of the game's picture when that costs little (sharp: up to SHARP_LOSS of the area, "Whole
+  // pixels only" – ?px=whole, setWholePixels – up to the usual ~15 %); the frame's black shows around it. No transform
+  // and no faked pixel ratio: the pointer (DS touch) stays exactly where RetroArch measures it.
+  const SHARP_LOSS = 0.06;
+  let wholePixels = q.get('px') === 'whole';
+  let pxScale = null;
+  import('/lib/pixelscale.mjs').then((m) => { pxScale = m; fit(); }, () => {});
+  const PICTURE = { gba: { w: 240, h: 160 }, gbc: { w: 160, h: 144 }, gb: { w: 160, h: 144 } };
+  function fit() {
+    const box = document.getElementById('game');
+    if (!pxScale || !box) return;
+    const src = system === 'nds' ? (sideBySide ? { w: 512, h: 192 } : { w: 256, h: 384 }) : PICTURE[system];
+    if (!src) return;
+    const s = pxScale.sharpScale(src, { w: innerWidth, h: innerHeight }, window.devicePixelRatio || 1, { whole: true, maxLoss: wholePixels ? pxScale.WHOLE_MAX_LOSS : SHARP_LOSS });
+    // (inline: EmulatorJS sets the element's classes itself)
+    Object.assign(box.style, s.whole
+      ? { inset: 'auto', left: '50%', top: '50%', transform: 'translate(-50%, -50%)', width: `${s.w}px`, height: `${s.h}px` }
+      : { inset: '', left: '', top: '', transform: '', width: '', height: '' });
+  }
+  addEventListener('resize', fit);
+  // WebGL canvases without preserveDrawingBuffer read back empty outside the frame that drew them.
+  // A rAF callback queued from outside a frame runs after EmulatorJS' own one in the same frame, so the
+  // buffer is still intact there. If that still reads black we fall back to RetroArch's own screenshot
+  // (PNG of the core framebuffer, a bit more CPU) and stick with it once it proves to work.
+  let shotMode = 'canvas'; // → 'core'
+  let canvasBlack = 0;
+  let shot = null;
+  const shotCtx = (w, h) => {
+    if (!shot) {
+      shot = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
+    }
+    if (shot.width !== w) shot.width = w;
+    if (shot.height !== h) shot.height = h;
+    return shot.getContext('2d', { alpha: false, willReadFrequently: true });
+  };
+  const withTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
+  const nextFrame = () => withTimeout(new Promise((r) => requestAnimationFrame(() => r(true))), 400);
+  function isBlack(ctx, w, h) {
+    const d = ctx.getImageData(0, 0, w, h).data;
+    for (let i = 0; i < d.length; i += 4 * 7) if (d[i] > 10 || d[i + 1] > 10 || d[i + 2] > 10) return false;
+    return true;
+  }
+  function encode(type, quality) {
+    return shot.convertToBlob ? shot.convertToBlob({ type, quality }) : new Promise((r) => shot.toBlob(r, type, quality));
+  }
+  async function coreShot() {
+    // GM().screenshot() polls forever if the core never writes the file – do it with a bounded poll.
+    const gm = GM();
+    try { gm.FS.unlink('screenshot.png'); } catch (e) { /* none */ }
+    gm.functions.screenshot();
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      try {
+        gm.FS.stat('/screenshot.png');
+        return await createImageBitmap(new Blob([gm.FS.readFile('/screenshot.png')], { type: 'image/png' }));
+      } catch (e) { /* not written yet */ }
+    }
+    return null;
+  }
+  function drawScaled(src, sx, sy, sw, sh, maxW) {
+    // maxW is the width of a 4:3 picture; a wider one may be as tall as that one (a width cap alone shrank wide
+    // pictures to a strip)
+    const scale = Math.min(1, maxW / Math.min(sw, (sh * 4) / 3));
+    const w = Math.max(1, Math.round(sw * scale));
+    const h = Math.max(1, Math.round(sh * scale));
+    const ctx = shotCtx(w, h);
+    ctx.imageSmoothingEnabled = scale < 1; // smooth when shrinking, crisp pixels otherwise
+    ctx.imageSmoothingQuality = 'medium';
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, w, h);
+    return { ctx, w, h };
+  }
+  /** Small JPEG/WebP of the current picture, ≤ maxW px wide. Resolves null when there is nothing to show. */
+  // One at a time: the partner share, save-state thumbnails and screenshots all draw into the same scratch
+  // canvas – overlapping calls used to overwrite each other's picture (black or torn frames for the partner).
+  let shotChain = Promise.resolve();
+  function snapshot(opts) {
+    const run = shotChain.then(() => snapshotNow(opts));
+    shotChain = run.catch(() => null);
+    return run;
+  }
+  async function snapshotNow({ maxW = 192, type = 'image/jpeg', quality = 0.5 } = {}) {
+    if (!window.__emu.ready || !GM()) return null;
+    // Fast-forward draws outside animation frames, so the canvas can't be read in step – take the core's picture.
+    const ff = !!E()?.isFastForward;
+    if (shotMode === 'canvas' && !ff) {
+      const c = gameCanvas();
+      if (!c || !c.width || !c.height) return null;
+      // Only read in an animation frame in which the core actually drew: on a 120 Hz screen the game draws in
+      // every other frame, and in the others the WebGL buffer is already cleared – the read comes back black or
+      // half drawn (that was the partner's "top screen missing / broken sprites").
+      const gm = GM();
+      let drawn = false;
+      for (let i = 0, last = gm.getFrameNum(); i < 6 && !drawn; i++) {
+        if (!(await nextFrame())) return null; // hidden iframe: no frames are drawn
+        const now = gm.getFrameNum();
+        drawn = now !== last;
+        last = now;
+      }
+      if (!drawn) return null; // paused – the partner keeps the last picture
+      const r = gameRect(c);
+      const { ctx, w, h } = drawScaled(c, r.x, r.y, r.w, r.h, maxW);
+      if (!isBlack(ctx, w, h)) {
+        canvasBlack = 0;
+        return encode(type, quality);
+      }
+      // A black picture can be a real fade – send it only when it holds; never a single stray one.
+      if (++canvasBlack < 3) return null;
+      if (canvasBlack < 6) return encode(type, quality);
+    }
+    let bmp = null;
+    try { bmp = await coreShot(); } catch (e) { bmp = null; }
+    if (!bmp) return null;
+    const { ctx, w, h } = drawScaled(bmp, 0, 0, bmp.width, bmp.height, maxW);
+    bmp.close?.();
+    // the core's picture has content while the canvas kept reading black → the canvas can't be read back here
+    if (shotMode === 'canvas' && !ff && !isBlack(ctx, w, h)) shotMode = 'core';
+    return encode(type, quality);
+  }
+
+  // ---- turbo audio ------------------------------------------------------------------------------
+  // Emscripten's OpenAL plays the core's sound through one gain node per source into the context's gain,
+  // which feeds the speakers directly. Once the core has audio, a mixer (/lib/turboaudio.mjs) and our own
+  // volume gain go between that context gain and the speakers: at 1× the mixer records the game's sound;
+  // while fast-forwarding it mutes the sped-up sound and, in "music" mode, loops the recorded music at
+  // normal speed. The volume moves to our gain then (EmulatorJS' per-source gains stay at 1), so the
+  // recording doesn't depend on the volume slider. Until it is attached, volume works as before.
+  const audio = { volume: window.EJS_volume, mode: 'music', speed: 1, key: null, paused: false, al: null, vol: null, node: null, plain: null, post: null, kind: null, chain: null, busy: false, failed: false, renew: false, renewals: 0, info: {}, log: [], seq: 0, subs: new Set() };
+  const tellAudio = (m) => audio.post?.(m);
+  // Who decides what is heard while fast-forwarding: this page, from its own state (speed, turbo audio mode, volume) –
+  // not the mixer and not RetroArch. The mixer makes the music; the page's gains make sure the chosen mode wins
+  // whatever happens to the audio objects underneath (a rebuilt AudioContext, a mixer that failed or stopped, a second
+  // context still playing): "Mute" mutes every path to the speakers, "Music continues" never lets the core's own
+  // fast-forward sound through outside the mixer, and a mixer that broke down plays nothing while fast-forwarding.
+  // (lib/turbochain.mjs turboLevels – loaded long before the core makes its first AudioContext; until then: 1× open, FF shut)
+  let turboLevels = null;
+  const ffNow = () => audio.speed > 1;
+  const levels = () => turboLevels?.({ ff: ffNow(), mode: audio.mode, volume: audio.volume, attachedOnce: !!audio.attachedOnce, broken: !!audio.chain?.broken }) ?? { gate: ffNow() ? 0 : 1, vol: ffNow() ? 0 : 1 };
+  /** The mixer path (mixer → volume gain → speakers) of the chain playing now. */
+  const volLevel = () => levels().vol;
+  // The core's sound never reaches the speakers on its own: every connection straight to an AudioContext's output
+  // goes through a gate. Until the mixer has taken a context's sound over (attachAudio), the gate holds what should
+  // be heard – the volume at 1×, nothing while fast-forwarding. Changing the DS screen layout (or any core
+  // restart) re-creates the OpenAL context, and without the gate its first moments played at full volume, muted
+  // game or not. Before the first attach EmulatorJS still sets the volume itself (source gains), so the gate is open.
+  const gates = new Set();
+  const leak = { at: 0, count: 0, changed: 0 }; // changed: when the page last moved a gain (its 15 ms fade and the mixer's 80 ms one are no leak)
+  const ownNodes = new WeakSet();
+  const gateLevel = () => levels().gate;
+  const refreshGates = () => {
+    leak.changed = performance.now();
+    // set outright: only sound the mixer doesn't handle yet passes here (automation on a context that isn't running
+    // yet was seen to never apply)
+    for (const g of gates) {
+      if (g.context.state === 'closed') {
+        gates.delete(g); // (a context the core left behind, closed by turbochain.mjs)
+        continue;
+      }
+      g.gain.cancelScheduledValues(0);
+      g.gain.value = gateLevel();
+    }
+    if (audio.vol && audio.vol.context.state !== 'closed') {
+      const v = volLevel();
+      if (Math.abs(audio.vol.gain.value - v) > 1e-4 || v === 0) {
+        audio.vol.gain.cancelScheduledValues(0);
+        if (audio.vol.context.state === 'running') audio.vol.gain.setTargetAtTime(v, audio.vol.context.currentTime, 0.015);
+        else audio.vol.gain.value = v;
+      }
+    }
+  };
+  {
+    const nativeConnect = AudioNode.prototype.connect;
+    const gateOf = new WeakMap();
+    AudioNode.prototype.connect = function (dest, ...rest) {
+      if (!(dest instanceof AudioDestinationNode) || ownNodes.has(this)) return nativeConnect.call(this, dest, ...rest);
+      let g = gateOf.get(dest);
+      if (!g) {
+        g = dest.context.createGain();
+        g.gain.value = gateLevel();
+        ownNodes.add(g);
+        nativeConnect.call(g, dest);
+        gateOf.set(dest, g);
+        gates.add(g);
+        meter(g, 'gate'); // (what of the core's sound passes outside the mixer – diagnostics)
+      }
+      nativeConnect.call(this, g, ...rest);
+      const info = ctxInfo.get(dest.context);
+      if (info && info.feeds.length < 8) {
+        // (whether it is OpenAL's context gain is only known once alcCreateContext has registered the context – see audioGraph)
+        info.feeds.push({ node: this.constructor?.name || 'AudioNode', ref: this, t: Math.round(performance.now()) });
+        window.__audioEvent?.({ type: 'graph', what: 'feed', ctx: info.id, node: this.constructor?.name || 'AudioNode' });
+      }
+      return dest;
+    };
+  }
+  // What really reaches the speakers, per path (diagnostics, and a "leak" event when sound is heard where the chosen mode
+  // says it must not be): an analyser behind each gate (the core's sound outside any mixer) and behind the mixer's volume.
+  const meters = [];
+  function meter(node, kind) {
+    try {
+      const an = node.context.createAnalyser();
+      an.fftSize = 1024;
+      AudioNode.prototype.connect.call(node, an); // (an analyser is no destination: straight through the patch)
+      meters.push({ node, kind, an, buf: new Float32Array(1024), ctx: ctxInfo.get(node.context)?.id ?? null, sum: 0, n: 0, peak: 0 });
+      if (meters.length > 24) meters.splice(0, meters.length - 24);
+    } catch {
+      // diagnostics only
+    }
+  }
+  /** Called every 250 ms: the level per path; while fast-forwarding, sound where the mode says silence is a leak. */
+  function readMeters() {
+    const ff = ffNow() && !audio.paused && performance.now() - leak.changed > 500;
+    for (let i = meters.length - 1; i >= 0; i--) if (meters[i].node.context.state === 'closed') meters.splice(i, 1);
+    for (const m of meters) {
+      if (m.node.context.state !== 'running') {
+        m.last = null;
+        continue;
+      }
+      m.an.getFloatTimeDomainData(m.buf);
+      let e = 0;
+      for (let i = 0; i < m.buf.length; i++) e += m.buf[i] * m.buf[i];
+      const rms = Math.sqrt(e / m.buf.length);
+      m.sum += rms;
+      m.n++;
+      m.peak = Math.max(m.peak, rms);
+      m.last = rms;
+      if (!ff || rms < 0.003) continue;
+      // mute: nothing at all; music: nothing from the core outside the mixer, and a mixer playing the game's own sound
+      const mixerGame = m.node === audio.vol && audio.mode === 'music' && audio.info.play?.src === 'game' && audio.info.play.mixer === audio.chain?.id;
+      // (a retired chain's volume still sounding is a leak too – it should have been unplugged)
+      const bad = audio.mode === 'mute' || (audio.mode === 'music' && (m.kind === 'gate' || mixerGame || (m.kind === 'vol' && m.node !== audio.vol)));
+      const now = performance.now();
+      if (bad && now - leak.at > 5000) {
+        leak.at = now;
+        leak.count++;
+        onAudioEvent({ type: 'leak', path: m.kind, ctx: m.ctx, rms: +rms.toFixed(4), mode: audio.mode, speed: audio.speed, gate: +gateLevel().toFixed(2), vol: audio.vol ? +audio.vol.gain.value.toFixed(2) : null, play: audio.info.play?.src ?? null });
+      }
+    }
+  }
+  /** Mean / peak level per path since the last call (for the perf window), and reset. */
+  function meterWindow() {
+    const out = {};
+    for (const m of meters) {
+      if (!m.n) continue;
+      const k = `${m.kind}${m.ctx ?? ''}`;
+      out[k] = { mean: +(m.sum / m.n).toFixed(4), peak: +m.peak.toFixed(4) };
+      m.sum = m.n = m.peak = 0;
+    }
+    return out;
+  }
+  // DS games: the ROM's own music (lib/sdat-worker.mjs reads its sound archive) – the mixer synthesizes the song
+  // that plays, so fast-forward keeps the real music at normal speed from the first second on.
+  const sdat = { worker: null, ready: false, post: null };
+  const sdatSong = (key) => {
+    const id = /^m(\d+)$/.exec(key || '')?.[1];
+    if (sdat.ready && id) sdat.worker.postMessage({ type: 'pack', key, id: Number(id) });
+  };
+  function startSdat() {
+    if (system !== 'nds' || typeof Worker !== 'function') return;
+    if (sdat.worker) {
+      // a new mixer (the core rebuilt its audio): it has no samples yet
+      if (sdat.ready && sdat.post !== audio.post) {
+        sdat.post = audio.post;
+        sdat.worker.postMessage({ type: 'reset' });
+        tellAudio({ type: 'sdat-ready' });
+        sdatSong(audio.key);
+      }
+      return;
+    }
+    try {
+      // started from a blob: the page is cross-origin isolated (COEP), and a blob worker inherits that, while a
+      // worker script of its own would need the header itself
+      const src = `import ${JSON.stringify(new URL('/lib/sdat-worker.mjs', location.href).href)};`;
+      sdat.worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), { type: 'module' });
+      sdat.worker.onerror = () => onAudioEvent({ type: 'sdat', ready: false, why: 'worker failed' });
+    } catch (err) {
+      console.warn('turbo audio: no music synthesizer', err);
+      return;
+    }
+    sdat.worker.onmessage = (e) => {
+      const m = e.data || {};
+      if (m.type === 'ready') {
+        sdat.ready = true;
+        sdat.post = audio.post;
+        onAudioEvent({ type: 'sdat', ready: true, seqs: m.seqs, path: m.path });
+        tellAudio({ type: 'sdat-ready' });
+        sdatSong(audio.key);
+      } else if (m.type === 'none') onAudioEvent({ type: 'sdat', ready: false, why: m.why });
+      else if (m.type === 'pack' && m.pack) {
+        if (sdat.post !== audio.post) return; // made for a mixer that is gone
+        tellAudio({ type: 'sdat', key: m.key, pack: m.pack });
+      }
+    };
+    sdat.worker.postMessage({ type: 'rom', url: new URL(window.EJS_gameUrl, location.href).href });
+  }
+  window.__audioEvent = (e) => onAudioEvent(e);
+  const onAudioEvent = (e) => {
+    if (e?.type === 'error') console.warn('turbo audio:', e.message);
+    if (e?.type === 'probe') {
+      audio.info.probe = { ...e, t: Math.round(performance.now()) }; // (every few seconds – kept, not logged)
+      return;
+    }
+    if (e?.type) {
+      const x = { ...e, t: Math.round(performance.now()), n: ++audio.seq };
+      audio.info[e.type] = e;
+      audio.log.push(x); // the last events, for diagnosis
+      if (audio.log.length > 200) audio.log.shift();
+      for (const f of audio.subs) {
+        try {
+          f(x);
+        } catch {
+          // the page's problem
+        }
+      }
+    }
+  };
+  // "Plain" turbo audio: the core's sound goes straight to the volume, the mixer is out of the path and idle (paused) –
+  // no recording, no loop search, nothing extra on the audio thread. The other modes run through the mixer.
+  const mixerMode = () => (audio.mode === 'plain' ? 'original' : audio.mode);
+  const mixerPaused = () => audio.paused || audio.mode === 'plain';
+  function routeAudio() {
+    const { al, node, vol } = audio;
+    const plain = audio.mode === 'plain';
+    if (!al || !node || !vol || audio.plain === plain) return;
+    try { al.gain.disconnect(); } catch { /* not connected */ }
+    try { node.disconnect(); } catch { /* not connected */ }
+    if (plain) al.gain.connect(vol);
+    else {
+      al.gain.connect(node);
+      node.connect(vol);
+    }
+    audio.plain = plain;
+  }
+  // Every chain built so far (lib/turbochain.mjs): when the core rebuilds its audio, the old chain is taken down – it kept
+  // playing in the AudioContext OpenAL left behind, out of reach of every later command.
+  const chainsReady = import('/lib/turbochain.mjs').then((m) => {
+    turboLevels = m.turboLevels;
+    return (audio.chains = new m.MixerChains());
+  });
+  /** The core still plays through this OpenAL context (it destroys a replaced one, but never closes its AudioContext). */
+  const alInUse = (al) => Object.values(GM()?.Module?.AL?.contexts || {}).includes(al);
+  /**
+   * What the playing mixer recorded (its song library and the music it played last), asked for before a new chain takes
+   * over – so a rebuilt AudioContext (Windows restarts its GPU process now and then, and the core's sound with it) doesn't
+   * start from nothing and fall silent in every fast-forward until the songs are heard again at 1×.
+   */
+  function askMemory(chain, ms = 600) {
+    if (!chain?.post || chain.retired) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const done = (m) => {
+        clearTimeout(timer);
+        chain.onExport = null;
+        resolve(m);
+      };
+      const timer = setTimeout(() => done(null), ms);
+      chain.onExport = done;
+      try {
+        chain.post({ type: 'export' });
+      } catch {
+        done(null);
+      }
+    });
+  }
+  /** The mixer stopped working (an error on the audio thread, or no blocks processed while its context runs). */
+  function mixerDown(chain, why) {
+    if (!chain || chain.broken || chain.retired) return;
+    chain.broken = why;
+    onAudioEvent({ type: 'broken', mixer: chain.id, why });
+    refreshGates(); // fast-forward in "music": nothing rather than the game's sound passed through
+    // a fresh mixer for the same context (a few times per session at most – a mixer that keeps failing stays out)
+    if (chain === audio.chain && audio.renewals < 3) {
+      audio.renewals++;
+      audio.renew = true;
+    }
+  }
+  async function attachAudio() {
+    const al = GM()?.Module?.AL?.currentCtx;
+    if (!al?.audioCtx || !al.gain || (al === audio.al && !audio.renew) || audio.busy || audio.failed) return;
+    audio.busy = true;
+    const renew = al === audio.al;
+    audio.renew = false;
+    const ac = al.audioCtx;
+    const t0 = performance.now();
+    try {
+      const chains = await chainsReady;
+      const id = chains.nextId();
+      const prev = audio.chain;
+      const chain = { id, al, node: null, vol: null, post: null, broken: false, retired: false, onExport: null };
+      // events from the mixer: the hand-over reply is taken here (megabytes of samples – never into the log)
+      const deliver = (e) => {
+        if (e?.type === 'export') return chain.onExport?.(e);
+        if (chain.retired) return;
+        if (e?.type === 'error') mixerDown(chain, 'error');
+        onAudioEvent({ ...e, mixer: id });
+      };
+      let node;
+      let post;
+      let kind = 'worklet';
+      // what the mixer must know before its first block (the same is sent again once it is wired up – the state may
+      // have changed while the module loaded)
+      const initial = () => [
+        { type: 'skip', on: FF_SKIP },
+        { type: 'mode', mode: mixerMode() },
+        { type: 'paused', paused: mixerPaused() },
+        ...(audio.key ? [{ type: 'song', key: audio.key }] : []),
+        { type: 'speed', ratio: Math.min(audio.speed, MAX_SOUND_RATIO) },
+      ];
+      try {
+        await ac.audioWorklet.addModule('/lib/turboaudio-worklet.mjs');
+        node = new AudioWorkletNode(ac, 'turbo-audio', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers', processorOptions: { init: initial() } });
+        node.port.onmessage = (e) => deliver(e.data);
+        node.onprocessorerror = () => mixerDown(chain, 'processorerror');
+        post = (m) => node.port.postMessage(m);
+      } catch (err) {
+        // no AudioWorklet: the same mixer in a ScriptProcessor (runs on this thread, in larger blocks)
+        console.warn('turbo audio: no AudioWorklet, using a ScriptProcessor', err);
+        const { TurboMixer } = await import('/lib/turboaudio.mjs');
+        const mixer = new TurboMixer(ac.sampleRate, { onEvent: deliver });
+        for (const m of initial()) mixer.command(m);
+        let broken = false;
+        node = ac.createScriptProcessor(2048, 2, 2);
+        node.onaudioprocess = (e) => {
+          const i = e.inputBuffer;
+          const o = e.outputBuffer;
+          const l = i.getChannelData(0);
+          const r = i.getChannelData(i.numberOfChannels > 1 ? 1 : 0);
+          if (!broken) {
+            try {
+              return mixer.process(l, r, o.getChannelData(0), o.getChannelData(1));
+            } catch (er) {
+              broken = true;
+              console.warn('turbo audio failed', er);
+              deliver({ type: 'error', message: String(er?.message || er) });
+            }
+          }
+          o.getChannelData(0).set(l);
+          o.getChannelData(1).set(r);
+        };
+        post = (m) => mixer.command(m);
+        kind = 'script';
+      }
+      // what the mixer before recorded (one that broke down still answers on its port – its library is plain samples)
+      const memory = prev && !prev.retired ? await askMemory(prev) : null;
+      if (GM()?.Module?.AL?.currentCtx !== al) {
+        // the core replaced its context meanwhile – next round (this mixer was never wired up)
+        if (node.port) node.port.onmessage = null;
+        else node.onaudioprocess = null;
+        return;
+      }
+      const vol = ac.createGain();
+      ownNodes.add(vol);
+      vol.connect(ac.destination);
+      meter(vol, 'vol');
+      E().volume = 1;
+      E().setVolume(1);
+      Object.assign(chain, { node, vol, post, kind });
+      chains.adopt(chain, alInUse);
+      Object.assign(audio, { al, vol, node, post, kind, chain, attachedOnce: true, plain: null });
+      vol.gain.value = volLevel();
+      onAudioEvent({ type: 'attach', mixer: id, kind, sampleRate: ac.sampleRate, ctx: ctxInfo.get(ac)?.id ?? null, renew, ms: Math.round(performance.now() - t0), ...chains.counts() });
+      for (const m of initial()) post(m);
+      routeAudio();
+      refreshGates(); // (from now on a context the mixer hasn't taken over yet holds its sound back)
+      if (memory) {
+        post({ type: 'import', sr: memory.sr, lib: memory.lib, last: memory.last });
+        onAudioEvent({ type: 'handover', from: prev.id, to: id, songs: memory.lib?.length ?? 0, last: !!memory.last, sr: memory.sr });
+      } else if (prev) onAudioEvent({ type: 'handover', from: prev.id, to: id, songs: 0, why: 'no answer' });
+      startSdat();
+    } catch (err) {
+      console.warn('turbo audio not attached – plain sound', err);
+      onAudioEvent({ type: 'attach', failed: true, message: String(err?.message || err) });
+      audio.failed = true;
+      refreshGates();
+    } finally {
+      audio.busy = false;
+    }
+  }
+  // A mixer that stopped processing (its context runs, its block counter doesn't move) is as good as broken. Asked every
+  // few seconds; the answer is kept for "Save diagnostics" (audio.info.probe).
+  // Only a mixer that falls behind its own context counts: the context's clock moved on (it renders) while the mixer's
+  // block counter didn't, in a fresh answer. A whole audio system that stands still (a machine under full load – seen in a
+  // Windows VM with the context's clock frozen too) is no fault of the mixer, and a late answer is no frozen counter.
+  const health = { at: 0, quanta: -1, ctxTime: -1, probeT: -1, stuck: 0 };
+  function checkMixer() {
+    const now = performance.now();
+    if (!audio.chain || audio.chain.broken || now - health.at < 3000) return;
+    const p = audio.info.probe;
+    const ac = audio.al?.audioCtx;
+    const fresh = p && p.mixer === audio.chain.id && p.t !== health.probeT;
+    const rendered = ac?.state === 'running' && health.ctxTime >= 0 && ac.currentTime - health.ctxTime > 1;
+    if (health.at && fresh && rendered && health.quanta >= 0) {
+      health.stuck = p.quanta === health.quanta ? health.stuck + 1 : 0;
+      if (health.stuck >= 2) mixerDown(audio.chain, 'stalled');
+    } else if (fresh) health.stuck = 0;
+    if (fresh) {
+      health.quanta = p.quanta;
+      health.probeT = p.t;
+    } else if (p?.mixer !== audio.chain.id) health.quanta = -1;
+    health.ctxTime = ac ? ac.currentTime : -1;
+    health.at = now;
+    tellAudio({ type: 'probe' });
+  }
+  // Polled while the game runs: attach once the core has audio, and tell the mixer when the game stands
+  // still (paused, hidden tab) – that gap is no silence in the music and nothing should play meanwhile.
+  // The speed the emulator really reaches while fast-forwarding (a slow machine: 4× asked, ≈2.7× reached) – the
+  // sped-up sound is sped up that much, so the mixer slows it down by this, not by the step.
+  const rate = { t: 0, f: 0 };
+  function measureRate() {
+    const ff = !!E()?.isFastForward && audio.speed > 1;
+    const now = performance.now();
+    const f = ff ? GM().getFrameNum() : 0;
+    if (ff && rate.t && now - rate.t >= 450) {
+      const r = (f - rate.f) / ((now - rate.t) / 1000) / 60;
+      if (r > 0.5) tellAudio({ type: 'rate', ratio: Math.round(r * 100) / 100 });
+    }
+    if (!ff || !rate.t || now - rate.t >= 450) Object.assign(rate, { t: ff ? now : 0, f });
+  }
+  // ---- what the game and its sound really do (the pacer's sound target, "Save diagnostics") -------------
+  const MAX_SOUND_RATIO = 16; // RetroArch speeds its fast-forward sound up at most 16× (AUDIO_MIN_RATIO)
+  const sound = { underruns: 0, ffHoles: 0, lead: null, leadMin: null, hooked: null, longTasks: 0, longMs: 0 };
+  // OpenAL (Emscripten) stops a source that runs dry; RetroArch starts it again with its next sound. At 1× that is an
+  // audible drop-out – the clearest sign the sound didn't arrive in time. (While fast-forwarding it is expected now and then.)
+  function hookAl() {
+    const AL = GM()?.Module?.AL;
+    if (!AL?.setSourceState || sound.hooked === AL) return;
+    sound.hooked = AL;
+    const set = AL.setSourceState;
+    AL.setSourceState = function (src, state) {
+      if (src?.state === 0x1012 && state === 0x1014 && !E()?.paused && document.visibilityState !== 'hidden') {
+        if (speed > 1) sound.ffHoles++;
+        else sound.underruns++;
+      }
+      return set.apply(this, arguments);
+    };
+  }
+  /** Seconds of the game's sound queued in OpenAL and not yet heard; 0 when it ran dry, null without sound. */
+  function soundLead() {
+    const AL = GM()?.Module?.AL;
+    const ctx = AL?.currentCtx;
+    if (!ctx?.audioCtx || !AL.updateSourceTime) return null;
+    for (const src of Object.values(ctx.sources || {})) {
+      if (!src?.bufQueue) continue;
+      if (src.state !== 0x1012) return 0; // (not playing)
+      AL.updateSourceTime(src); // what alGetSourcei does too: moves past what has been heard
+      let lead = 0;
+      for (let i = src.bufsProcessed; i < src.bufQueue.length; i++) lead += src.bufQueue[i]?.audioBuf?.duration || 0;
+      const head = src.audioQueue?.[0];
+      if (head) lead -= Math.max(0, ctx.audioCtx.currentTime - head._startTime);
+      return Math.max(0, lead);
+    }
+    return null;
+  }
+  // At 1× the pacer runs the game a few percent faster or slower while the sound buffer is far from half full –
+  // where RetroArch's rate control (±0.5 %) wants it too. That fills the cushion within a second or two after the
+  // start, a pause or a drop-out instead of half a minute.
+  function steerSound() {
+    const lead = soundLead();
+    if (!pacer) return;
+    if (lead == null || speed > 1 || E()?.paused) {
+      pacer.corr = 0;
+      sound.lead = null;
+      return;
+    }
+    sound.lead = sound.lead == null ? lead : sound.lead * 0.6 + lead * 0.4; // (the audio clock moves in 10 ms steps on Windows)
+    sound.leadMin = sound.leadMin == null ? lead : Math.min(sound.leadMin, lead);
+    const target = AUDIO_LATENCY / 2000;
+    const err = (target - sound.lead) / target;
+    pacer.corr = Math.abs(err) < 0.15 ? 0 : Math.max(-0.02, Math.min(0.04, err * 0.04));
+  }
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        sound.longTasks++;
+        sound.longMs = Math.max(sound.longMs, e.duration);
+      }
+    }).observe({ type: 'longtask', buffered: false });
+  } catch {
+    // no long task timing here
+  }
+  // Every couple of seconds: the speed reached, the display, how the frames were spread, the sound buffer.
+  const perfLog = { at: 0, f: 0, u: 0, h: 0, lt: 0, last: null };
+  function perfWindow() {
+    const pace = pacer;
+    if (!pace) return;
+    const now = performance.now();
+    const f = GM()?.getFrameNum?.() ?? 0;
+    const restart = () => {
+      Object.assign(perfLog, { at: now, f, u: sound.underruns, h: sound.ffHoles, lt: sound.longTasks });
+      pace.resetStats();
+      sound.leadMin = null;
+      sound.longMs = 0;
+    };
+    if (!perfLog.at || f < perfLog.f || E()?.paused || document.visibilityState === 'hidden') return restart();
+    const s = (now - perfLog.at) / 1000;
+    if (s < 2) return;
+    const fps = (f - perfLog.f) / s;
+    perfLog.last = {
+      speed: speed === Infinity ? 'max' : speed,
+      fps: +fps.toFixed(1),
+      reached: +(fps / pace.fps).toFixed(2),
+      displayHz: pace.disp ? +(1000 / pace.disp).toFixed(1) : null,
+      busyPct: Math.round((pace.busy / (s * 1000)) * 100), // of the time, running the core
+      budgetHits: pace.budgetHits, // display frames in which the core used up its share and frames were left out
+      maxFrameGapMs: Math.round(pace.maxGap), // longest stretch without a new game frame
+      underruns: sound.underruns - perfLog.u,
+      ffHoles: sound.ffHoles - perfLog.h,
+      soundMs: sound.lead == null ? null : Math.round(sound.lead * 1000),
+      soundMinMs: sound.leadMin == null ? null : Math.round(sound.leadMin * 1000),
+      corr: +pace.corr.toFixed(3),
+      longTasks: sound.longTasks - perfLog.lt,
+      longestTaskMs: Math.round(sound.longMs),
+      heard: meterWindow(), // level per path to the speakers: gate<ctx> = the core's sound outside the mixer, vol<ctx> = the mixer
+      leaks: leak.count,
+    };
+    restart();
+  }
+  function syncAudio() {
+    attachAudio();
+    readMeters();
+    checkMixer();
+    hookAl();
+    steerSound();
+    perfWindow();
+    measureRate();
+    const paused = !!E()?.paused || document.visibilityState === 'hidden';
+    if (paused !== audio.paused) {
+      audio.paused = paused;
+      tellAudio({ type: 'paused', paused: mixerPaused() });
+    }
+  }
+  // the game jumped (state loaded, reset): the recorded music doesn't lead into what comes next
+  const cutAudio = () => {
+    audio.key = null; // the mixer forgets the song key too – the page's next reading (even the same one) is sent again
+    tellAudio({ type: 'cut' });
+  };
+
+  let speed = 1;
+  let ffRatio = 3; // the last fast-forward step (the play view's indicator falls back to it)
+  // DeSmuME draws every frame in software. RetroArch already shows at most 60 of them per second while fast-forwarding
+  // (fastforward_frameskip), but the core still renders each one – so it skips rendering some itself while
+  // fast-forwarding: every other frame, and at full power (lib/pacer.mjs) as many as nobody sees anyway – 2 of 3 at 3×,
+  // 3 of 4 from 4×. HeartGold on an M1 (town, ~10 ms per frame): ~10 % faster than with 1 (more barely helps – the
+  // emulated CPUs, not the drawing, take the time there). Here and not in the play view, so that holding Tab gets it too.
+  // At 1× the page's own setting applies (play.mjs raises it on a computer that can't hold 60 fps).
+  const isDesmume = () => window.EJS_core === 'desmume';
+  let skip1x = '0';
+  let skipNow = null;
+  const ffSkip = () => (fullTurbo ? String(Math.min(3, Math.max(1, Number.isFinite(speed) ? Math.ceil(speed) - 1 : 3))) : '1');
+  function applySkip() {
+    const v = speed > 1 ? ffSkip() : skip1x;
+    if (!isDesmume() || v === skipNow || !E()?.menuOptionChanged) return;
+    skipNow = v;
+    E().menuOptionChanged('desmume_frameskip', v);
+  }
+  window.__emu = {
+    ready: false,
+    system: () => (E() ? emuSystem() : undefined),
+    locateRam,
+    ramInfo: () => ({ ...ram }),
+    read,
+    write,
+    paused: () => !!E()?.paused,
+    pause: () => E().pause(),
+    resume: () => E().play(),
+    togglePause: () => E().togglePlaying(),
+    restart: () => {
+      cutAudio();
+      return GM().restart();
+    },
+    /** Settings › Controls / Controller changed while the game runs: { controls, pads } as in config. */
+    setControls: (config) => setControls(config),
+    /** 1–4, or Infinity: as fast as this computer can. */
+    setSpeed(ratio) {
+      ratio = ratio === Infinity ? Infinity : Math.max(1, Number(ratio) || 1);
+      speed = ratio;
+      audio.speed = ratio;
+      refreshGates();
+      rate.t = 0; // measure the new step afresh
+      // (the mixer slows the sped-up sound down by the speed reached, measured – "Max" starts from RetroArch's limit)
+      tellAudio({ type: 'speed', ratio: Math.min(ratio, MAX_SOUND_RATIO) });
+      pacer?.setSpeed(ratio);
+      perfLog.at = 0; // a fresh measuring window for the new step
+      if (ratio > 1) {
+        ffRatio = ratio;
+        // RetroArch runs fast-forward unlimited (fastforward_ratio 0) – the pacer sets the speed, so a step change
+        // (2× → 4×) needs no off/on round trip
+        if (!E().isFastForward) {
+          GM().setFastForwardRatio(0);
+          E().isFastForward = true;
+          GM().toggleFastForward(1);
+        }
+      } else {
+        E().isFastForward = false;
+        GM().toggleFastForward(0);
+      }
+      applySkip();
+    },
+    speed: () => speed,
+    /** Settings › "Full-power turbo": fast-forward may use (nearly) every display frame in full (lib/pacer.mjs). */
+    setFullTurbo(on) {
+      fullTurbo = !!on;
+      if (pacer) pacer.full = fullTurbo;
+      perfLog.at = 0;
+      if (window.__emu.ready) applySkip();
+    },
+    /** Emulated frames so far – the page measures the real speed with it. */
+    frames: () => GM().getFrameNum(),
+    /** Actual fast-forward state (may also be switched by EmulatorJS itself) and the ratio it runs at. */
+    fastForward: () => !!E()?.isFastForward,
+    ffRatio: () => ffRatio,
+    quickSave: (slot = 1) => GM().quickSave(slot),
+    quickLoad: (slot = 1) => {
+      cutAudio();
+      return GM().quickLoad(slot);
+    },
+    getState: () => GM().getState(),
+    loadState: (u8) => {
+      // (a Game Boy game: a state of the browser player's Gambatte before 3.0.2 isn't mGBA's – refused, the game goes on)
+      if (gbOnMgba() && !mgbaGbState(u8)) return false;
+      cutAudio();
+      return GM().loadState(u8);
+    },
+    screenshot: () => GM().screenshot(),
+    /** EmulatorJS' output canvas (null until the core has started). */
+    canvas: () => (window.__emu.ready ? gameCanvas() : null),
+    /** Live video of the game (canvas.captureStream) for the partner's mini view, or null. */
+    captureStream(fps = 15) {
+      const c = window.__emu.ready ? gameCanvas() : null;
+      try { return c?.captureStream ? c.captureStream(fps) : null; } catch (e) { return null; }
+    },
+    /** Small still picture (Blob) for the partner's mini view: snapshot({ maxW, type, quality }). */
+    snapshot,
+    // Flush the core's SRAM to MEMFS and read it. Deliberately not GM().getSaveFile()/saveSaveFiles():
+    // those fire EmulatorJS' 'saveSaveFiles' event, which we report to the app as "the game saved"
+    // → the app flushes again → endless loop.
+    getSave() {
+      GM().functions.saveSaveFiles();
+      const bytes = GM().getSaveFile(false);
+      return bytes && isDsv() ? fromDsv(bytes) : withGbClock(bytes);
+    },
+    /** How the app's save reached the core at boot: 'loaded' | 'none' | 'failed' | 'missed' | 'pending'. */
+    bootSave: () => bootSave,
+    loadSave(bytes) {
+      const path = GM().getSaveFilePath();
+      mkdirs(GM(), path.slice(0, path.lastIndexOf('/')));
+      if (gb.clock) {
+        // (a clock cartridge: the clock in the save goes next to it – RetroArch loads both again)
+        const { sram, clock } = gb.lib.splitClock(bytes);
+        bytes = sram;
+        if (clock) GM().FS.writeFile(rtcPath(path), clock);
+      }
+      GM().FS.writeFile(path, isDsv() ? toDsv(bytes) : bytes);
+      GM().loadSaveFiles();
+      cutAudio();
+      GM().restart();
+    },
+    setVolume(v) {
+      audio.volume = v;
+      refreshGates(); // (the mixer's volume gain too)
+      if (!audio.vol) {
+        E().volume = v;
+        E().setVolume(v);
+      }
+    },
+    muted: () => audio.volume === 0,
+    /**
+     * What happens to the sound while fast-forwarding: 'music' (the song at normal speed – synthesized from the ROM or
+     * recorded at 1×) | 'mute' | 'original' | 'plain' (the sped-up original without the mixer – no extra audio work).
+     */
+    setTurboAudio(mode) {
+      audio.mode = mode;
+      refreshGates();
+      routeAudio();
+      tellAudio({ type: 'mode', mode: mixerMode() });
+      tellAudio({ type: 'paused', paused: mixerPaused() });
+    },
+    /** The music the game plays now (location.mjs musicKey; null = unknown): the turbo mixer follows it. */
+    songKey(key) {
+      if (!key || key === audio.key) return;
+      audio.key = key;
+      tellAudio({ type: 'song', key });
+      sdatSong(key);
+    },
+    /** Every mixer event from now on (the page keeps them for "Save diagnostics"); returns the unsubscribe. */
+    onAudio(f) {
+      audio.subs.add(f);
+      return () => audio.subs.delete(f);
+    },
+    /** Turbo audio state for checks from the console: how it is attached and the last search / switch. */
+    /** The nodes that feed the speakers (the gates and the volume) – for level checks. */
+    speakerNodes: () => [...gates, audio.vol].filter(Boolean),
+    turboAudio: () => ({ chain: audio.chain?.id ?? null, chainBroken: audio.chain?.broken || false, vol: audio.vol ? +audio.vol.gain.value.toFixed(3) : null, attached: audio.kind, current: !!audio.al && audio.al === GM()?.Module?.AL?.currentCtx, gates: [...gates].map((g) => +g.gain.value.toFixed(3)), gate: gateLevel(), once: !!audio.attachedOnce, failed: audio.failed, mode: audio.mode, speed: audio.speed, paused: audio.paused, volume: audio.volume, key: audio.key, sampleRate: audio.al?.audioCtx.sampleRate, mixers: audio.chains?.counts() ?? null, ...audio.info, log: audio.log.slice() }),
+    /**
+     * The sound's wiring for "Save diagnostics": every AudioContext the core made (rate, state, whether OpenAL still uses
+     * it, what is connected to its speakers), the mixer chains, the gains the page set, the levels heard per path.
+     */
+    audioGraph() {
+      const AL = GM()?.Module?.AL;
+      const alCtxs = Object.values(AL?.contexts || {});
+      const now = Math.round(performance.now());
+      return {
+        t: now,
+        mode: audio.mode,
+        speed: audio.speed === Infinity ? 'max' : audio.speed,
+        volume: audio.volume,
+        paused: audio.paused,
+        policy: { gate: +gateLevel().toFixed(3), vol: +volLevel().toFixed(3) },
+        chain: audio.chain ? { id: audio.chain.id, kind: audio.chain.kind, broken: audio.chain.broken || false, ctx: ctxInfo.get(audio.chain.al?.audioCtx)?.id ?? null, plain: audio.plain } : null,
+        mixers: audio.chains?.counts() ?? null,
+        renewals: audio.renewals,
+        failed: audio.failed,
+        probe: audio.info.probe ?? null,
+        contexts: contexts.map((c) => {
+          const al = alCtxs.find((x) => x.audioCtx === c.ac);
+          const gate = [...gates].find((g) => g.context === c.ac);
+          return {
+            id: c.id,
+            rate: c.rate,
+            state: c.ac.state,
+            ageS: Math.round((now - c.born) / 1000),
+            closedAt: c.closedAt,
+            openal: al ? (AL.currentCtx === al ? 'current' : 'kept') : 'gone', // OpenAL plays through it / still has it / dropped it
+            mixer: audio.chain?.al?.audioCtx === c.ac ? audio.chain.id : null,
+            // what was connected to its speakers outside the mixer (through the gate); openal: OpenAL's context gain, and
+            // whether it is still wired to the gate (false once a mixer took its sound over)
+            feeds: c.feeds.map((f) => ({ node: f.node, t: f.t, openal: alCtxs.some((x) => x.gain === f.ref), toGate: !!gate && audio.al?.gain !== f.ref })),
+            gate: gate ? +gate.gain.value.toFixed(3) : null,
+            vol: audio.vol?.context === c.ac ? +audio.vol.gain.value.toFixed(3) : null,
+            heard: meters.filter((m) => m.node.context === c.ac).map((m) => ({ path: m.kind, rms: m.last != null ? +m.last.toFixed(4) : null })),
+          };
+        }),
+        gl: glLog.slice(),
+      };
+    },
+    /**
+     * Diagnostics: the controller table EmulatorJS really plays with (game button → keyboard code and controller label)
+     * next to the one souldew handed it – EmulatorJS keeps settings of its own, which could win over ours.
+     */
+    padInfo() {
+      const table = (set) => Object.fromEntries(Object.entries(set?.[0] || {}).map(([k, v]) => [k, [v?.value ?? null, v?.value2 ?? null]]));
+      try {
+        return { player: 'emulatorjs', live: table(E()?.controls), ours: table(window.EJS_defaultControls), device: E()?.gamepadSelection?.[0] ?? null };
+      } catch (e) {
+        return { player: 'emulatorjs', error: String(e?.message || e) };
+      }
+    },
+    /** Timing and sound facts for "Save diagnostics": the sound card, the pacing, the last measuring window, totals. */
+    perf() {
+      const ac = GM()?.Module?.AL?.currentCtx?.audioCtx;
+      return {
+        sound: {
+          contextRate: ac?.sampleRate ?? null,
+          state: ac?.state ?? null,
+          baseLatencyMs: ac?.baseLatency != null ? +(ac.baseLatency * 1000).toFixed(1) : null,
+          outputLatencyMs: ac?.outputLatency != null ? +(ac.outputLatency * 1000).toFixed(1) : null,
+          coreOutRate: outRate || 44100, // what RetroArch was told to make
+          deviceRate: Math.round(deviceRate) || null, // the sound card's own rate (the context runs at ≤ 48 kHz)
+          ffSound: FF_SKIP ? 'normal pitch' : 'sped up',
+          bufferMs: AUDIO_LATENCY,
+          mixer: audio.kind || (audio.failed ? 'failed' : null),
+          mixers: audio.chains?.counts() ?? null, // live (1 once attached), built in all, contexts the core left behind and closed here
+          mode: audio.mode,
+        },
+        pacing: { fps: PACE_FPS, displayHz: pacer?.disp ? +(1000 / pacer.disp).toFixed(1) : null, speed: speed === Infinity ? 'max' : speed, fullTurbo, threads: !!window.EJS_threads, core: window.EJS_core, ...(gbOnMgba() ? { gbModel: window.EJS_defaultOptions.mgba_gb_model || null, gbClock: gb.from } : {}) },
+        last: perfLog.last,
+        totals: { underruns: sound.underruns, ffHoles: sound.ffHoles, longTasks: sound.longTasks },
+      };
+    },
+    setOption(k, v) {
+      if (k === 'desmume_frameskip') {
+        skip1x = String(v); // the page's choice for 1× – fast-forward picks its own (applySkip)
+        return applySkip();
+      }
+      if (/screens?_layout$/.test(k)) {
+        sideBySide = /left/i.test(v);
+        fit();
+      }
+      E().menuOptionChanged(k, v);
+    },
+    /** Settings › "Whole pixels only" switched while playing. */
+    setWholePixels(on) {
+      wholePixels = !!on;
+      fit();
+    },
+    fullscreen: () => document.documentElement.requestFullscreen?.(),
+  };
+
+  // Chrome suspends the core's AudioContext until the user interacts with this frame; the core then waits
+  // on its audio and the picture stands still. Offer one click to start (not needed in the desktop app).
+  function wakeAudio() {
+    const ctx = GM()?.Module?.AL?.currentCtx?.audioCtx;
+    if (!ctx || ctx.state !== 'suspended') return;
+    const tap = document.createElement('button');
+    tap.id = 'tap';
+    const label = document.createElement('span');
+    label.textContent = `▶ ${q.get('tap') || 'Click to start'}`; // text from the URL – never parsed as HTML
+    tap.append(label);
+    const go = () => {
+      ctx.resume().catch(() => {});
+      tap.remove();
+      removeEventListener('keydown', go, true);
+    };
+    tap.addEventListener('click', go);
+    addEventListener('keydown', go, true);
+    document.body.appendChild(tap);
+  }
+  // The graphics context of the game canvas: lost and restored when the GPU process restarts (Windows) – the core then
+  // re-inits its sound in a new AudioContext. Logged with the sound's events, so a report shows what came first.
+  const glLog = [];
+  function watchGl() {
+    const c = gameCanvas?.() || E()?.canvas;
+    if (!c || c.__glWatched) return;
+    c.__glWatched = true;
+    for (const what of ['webglcontextlost', 'webglcontextrestored']) {
+      c.addEventListener(what, () => {
+        const e = { what: what.slice(12), t: Math.round(performance.now()) };
+        glLog.push(e);
+        if (glLog.length > 20) glLog.shift();
+        onAudioEvent({ type: 'gl', what: e.what });
+      });
+    }
+  }
+  window.EJS_onGameStart = () => {
+    setTimeout(wakeAudio, 400);
+    try { watchGl(); } catch { /* diagnostics only */ }
+    syncAudio();
+    setInterval(syncAudio, 250);
+    // the core looked somewhere else for its save → let the app fall back to loadSave()
+    if (bootSave === 'loaded' && GM().getSaveFilePath() !== bootSavePath) bootSave = 'missed';
+    window.__emu.ready = true;
+    // Only the 12 game buttons stay bound (EJS_defaultControls below). EmulatorJS' own extras – L2/R2 on Tab/R,
+    // sticks on T/F/G/H…, hotkeys 24–29 on 1/2/3 – would collide with the app's shortcuts, so drop them for good.
+    try {
+      for (const set of [E().controls, E().defaultControllers]) {
+        for (const p of Object.values(set || {})) if (p) for (const n of Object.keys(p)) if (Number(n) >= 12) delete p[n];
+      }
+      E().enableMouseLock = false;
+    } catch (e) { /* older API */ }
+    // EmulatorJS flushed the battery save on its own (periodic 'save-save-interval' or on exit) →
+    // let the app write it to disk right away. Our own __emu.getSave() doesn't fire this event.
+    try { E().on('saveSaveFiles', () => window.parent?.postMessage({ type: 'emu-saved' }, location.origin)); } catch (e) { /* older API */ }
+    window.parent?.postMessage({ type: 'emu-started', core: E().getCore(), system: emuSystem() }, location.origin);
+  };
+  const forwardKey = (e, down) => window.parent?.postMessage({
+    type: 'emu-key', key: e.key, code: e.code, keyCode: e.keyCode, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey, down, repeat: e.repeat,
+    blur: e.blur || undefined,
+  }, location.origin);
+  let hotkeys = null; // the shortcuts' keys (Settings › Controls – lib/controls.mjs resolveHotkeys), handled by the play view
+  // (capture: before EmulatorJS' own key listener, which presses the game buttons)
+  window.addEventListener('keydown', (e) => {
+    forwardKey(e, true);
+    // a shortcut's exact key belongs to the play view: EmulatorJS never sees it (Shift+R as reset while R is the B
+    // button), and Tab fast-forwards here instead of moving the focus out of the game (before the controls are read: Tab)
+    if (controlsLib ? controlsLib.isHotkeyKey(e, hotkeys) : e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  window.addEventListener('keyup', (e) => forwardKey(e, false));
+  // Focus left the game while keys were held (alt-tab, a click outside): the keyups never come. End the turbo and
+  // let go of every game button – otherwise the player keeps walking in one direction when they come back.
+  let release = () => {};
+  window.addEventListener('blur', () => {
+    forwardKey({ key: 'Tab', code: 'Tab', blur: true }, false); // ends a held fast-forward
+    release();
+  });
+
+  // Controllers beyond what EmulatorJS does itself: the left stick works as the D-pad, ZR/RT/R2 toggles turbo,
+  // ZL/LT/L2 and the Home/PS/Guide button pause – those go to the page like the keyboard shortcuts.
+  // Which device plays is souldew's choice (lib/controls.mjs pickPad): the one picked in Settings › Controller, else the
+  // most controller-like one. EmulatorJS gives player 1 to whatever the browser lists first – on Windows that can be a
+  // USB microphone (issue #2), and the real controller then pressed nothing. So its gamepad events go through here:
+  // only the chosen device's reach the game, always as player 1.
+  let padWanted = null; // config.pads.device – Settings › Controller › "Controller to use"
+  let padActions = {}; // controller shortcuts: standard button index → action (lib/controls.mjs padActions, set with the controls)
+  function startPads(c) {
+    const joypad = c.BUTTONS.filter(c.isJoypad); // (not the 3DS half tilt)
+    const idx = Object.fromEntries(joypad.map((b) => [b.id, b.ejs]));
+    const stick = { up: false, down: false, left: false, right: false };
+    const held = {};
+    let chosen = null; // `${id}_${index}` of the device that plays (EmulatorJS' name for it)
+    const set = (dir, on) => {
+      if (stick[dir] === on) return;
+      stick[dir] = on;
+      try { GM()?.simulateInput(0, idx[dir], on ? 1 : 0); } catch { /* core not ready */ }
+    };
+    release = () => {
+      for (const b of joypad) try { GM()?.simulateInput(0, b.ejs, 0); } catch { /* core not ready */ }
+      for (const d of Object.keys(stick)) stick[d] = false;
+    };
+    const choose = () => {
+      const pad = c.pickPad(navigator.getGamepads?.() || [], padWanted);
+      const name = pad ? `${pad.id}_${pad.index}` : null;
+      if (name !== chosen) {
+        if (chosen) release(); // a new device: nothing stays pressed from the old one
+        chosen = name;
+        Object.keys(held).forEach((k) => delete held[k]);
+      }
+      // player 1 = the chosen device, nothing else (players 2–4 have no buttons in souldew anyway)
+      const sel = E()?.gamepadSelection;
+      if (Array.isArray(sel)) for (let i = 0; i < sel.length; i++) sel[i] = i === 0 ? (chosen || '') : '';
+      return pad;
+    };
+    let routed = null;
+    const route = () => {
+      const g = E()?.gamepad;
+      if (!g?.on || routed === g || typeof E().gamepadEvent !== 'function') return;
+      routed = g;
+      // EmulatorJS looks a device up by its position in its own list with the browser's index – wrong as soon as an
+      // index is skipped (a controller left), which also stopped its polling with an error. Hand it the position.
+      const forward = (e) => {
+        // the app's menus have the controller (lib/padnav.mjs): no new presses – releases still go through, so
+        // nothing stays held
+        if (c.appHasPad() && (e.type === 'buttondown' || (e.type === 'axischanged' && e.value))) return;
+        const list = g.gamepads || [];
+        const pos = list.findIndex((p) => p && p.index === e.gamepadIndex);
+        const p = list[pos];
+        if (!p || `${p.id}_${p.index}` !== chosen) return;
+        E().gamepadEvent({ ...e, gamepadIndex: pos });
+      };
+      for (const what of ['buttondown', 'buttonup', 'axischanged']) g.on(what, forward);
+      // its own (dis)connect handlers hand out player slots in the order devices appear – choose() does that now
+      g.on('connected', () => choose());
+      g.on('disconnected', () => setTimeout(choose, 0));
+      // (re)start its polling – one of those errors may already have ended it
+      if (typeof g.loop === 'function') {
+        clearTimeout(g.timeout);
+        g.loop();
+      }
+    };
+    let wasMuted = false;
+    setInterval(() => {
+      route(); // as soon as EmulatorJS is there – a controller may appear before the game runs
+      if (!window.__emu?.ready || document.visibilityState === 'hidden') return;
+      const pad = choose();
+      if (!pad) return;
+      const muted = c.appHasPad();
+      if (muted && !wasMuted) release(); // what the game held when the app took the controller
+      wasMuted = muted;
+      const [x = 0, y = 0] = muted ? [] : pad.axes;
+      set('left', x < -0.5);
+      set('right', x > 0.5);
+      set('up', y < -0.5);
+      set('down', y > 0.5);
+      for (const m of c.padHotkeyPresses(pad, padActions, held, muted)) window.parent?.postMessage(m, location.origin);
+    }, 16);
+  }
+  // Settings › Controls and › Controller changed while the game runs (play.mjs → __emu.setControls): the game often
+  // keeps running in the corner while the player re-binds buttons, and a reset doesn't load this page again
+  // (ticket #18). EmulatorJS looks every key and gamepad event up in its controls table, so the new bindings go there.
+  let controlsLib = null;
+  let controlsSig = '';
+  function setControls(config) {
+    const c = controlsLib;
+    const sig = JSON.stringify([config?.controls || null, config?.pads || null]);
+    if (!c || sig === controlsSig) return; // (the play view hands them over once the game runs – mostly what was read at start)
+    controlsSig = sig;
+    const table = c.ejsControls(config?.controls, undefined, config?.pads)[0];
+    padWanted = config?.pads?.device || null;
+    hotkeys = c.resolveHotkeys(config?.controls);
+    padActions = c.padActions(config?.pads);
+    window.parent?.postMessage({ type: 'emu-pad', action: 'ffHold', down: false }, location.origin); // (held under the old buttons)
+    release(); // what was held under the old buttons
+    // (not booted yet: EmulatorJS still takes the table it was handed – the same object, so it is updated in place)
+    if (window.EJS_defaultControls?.[0]) Object.assign(window.EJS_defaultControls[0], table);
+    const now = E()?.controls?.[0];
+    if (now && now !== window.EJS_defaultControls?.[0]) for (const [n, v] of Object.entries(table)) now[n] = { ...(now[n] || {}), ...v };
+  }
+  // Key mapping from Settings › Controls (config.controls) – read before EmulatorJS boots.
+  Promise.all([import('/lib/controls.mjs'), fetch('/api/status').then((r) => r.json()).catch(() => null)])
+    .then(async ([c, st]) => {
+      await c.detectLayout(st?.config?.lang); // keyCodes follow the printed letters (QWERTZ, AZERTY …)
+      window.EJS_defaultControls = c.ejsControls(st?.config?.controls, undefined, st?.config?.pads);
+      controlsLib = c;
+      controlsSig = JSON.stringify([st?.config?.controls || null, st?.config?.pads || null]);
+      padWanted = st?.config?.pads?.device || null;
+      hotkeys = c.resolveHotkeys(st?.config?.controls);
+      padActions = c.padActions(st?.config?.pads);
+      startPads(c);
+    })
+    .catch((e) => console.warn('controls not applied', e))
+    .then(() => gbReady)
+    .catch((e) => console.warn('Game Boy model not read', e))
+    .then(() => pacerReady)
+    .catch((e) => {
+      // (can't happen short of a broken install) – the display's frames drive the core directly then
+      console.warn('frame pacer not loaded', e);
+      fallback = true;
+      if (early.step) nativeRaf(early.step);
+    })
+    .finally(() => {
+      const s = document.createElement('script');
+      s.src = '/vendor/emulatorjs/loader.js';
+      document.body.appendChild(s);
+    });
+})();
+</script>
+<script type="module" src="/lib/browserworld.mjs"></script>
+</body>
+</html>

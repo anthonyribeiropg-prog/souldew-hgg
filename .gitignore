@@ -1,0 +1,50 @@
+# Dependencies and build output
+node_modules/
+dist/
+_extract/
+_ref/
+
+# Local data – never in the repo (ROMs, saves and runs are the player's own)
+runs/
+library/
+*.nds
+*.gb
+*.gbc
+*.gba
+*.zip
+*.7z
+# … except the small archives the tests unpack (made by the tests' authors, no game data)
+!test/fixtures/7z/*.7z
+*.3ds
+*.cci
+*.cxi
+*.cia
+*.zcci
+*.zcxi
+*.sav
+*.dsv
+*.srm
+*.state
+*.ips
+*.bps
+*.xdelta
+souldew-diagnostics-*.json
+
+# Downloaded or built tools (fetched by scripts/fetch-jre.mjs / the app)
+tools/emulator/
+tools/emulators/
+tools/jre/
+
+# Source material that lives elsewhere (the app uses web/assets/sounds/*)
+/*.wav
+
+# Local editor / OS / assistant files
+.DS_Store
+.claude/
+.vscode/
+.idea/
+*.log
+
+# souldew's 3DS part, built by scripts/build-ctr.mjs
+tools/ctr/
+tools/native/
