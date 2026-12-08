@@ -51,15 +51,19 @@ const en16 = (v) => Uint8Array.of(v & 0xff, (v >> 8) & 0xff);
 const en32 = (v) => Uint8Array.of(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
 
 /**
- * La mémoire du mode, branchée sur l'émulateur intégré. `emu` : `window.__emu` de la page du jeu (read, write,
+ * La mémoire du mode, branchée sur l'émulateur intégré. `emu` : `window.__emu` de la page du jeu, ou une fonction qui le rend (read, write,
  * writeChecked, fresh, ready, paused, frames ; web/lib/nativeplayer.mjs).
  */
 export class MemoireRom extends MemoireEnsemble {
   constructor(emu) {
     super();
-    this.emu = emu;
+    this.source = emu; // l'émulateur, ou une fonction qui le rend (la page du jeu peut se charger après)
     this.seqBloc = [0, 0]; // les `seq` des deux blocs de coéquipiers (nous les écrivons)
     this.dernier = { images: null, at: 0 };
+  }
+
+  get emu() {
+    return typeof this.source === 'function' ? this.source() : this.source;
   }
 
   // ---- lecture / écriture brutes ----------------------------------------------------------------------------------------
@@ -84,6 +88,10 @@ export class MemoireRom extends MemoireEnsemble {
   actif() {
     const b = this._lire(0, 0x2c);
     return !!b && u32(b, OFF.magique) === MAGIQUE && u32(b, OFF.varEnsemble) === 1;
+  }
+  hoteEnPlace() {
+    const b = this._lire(OFF.magique, 4);
+    return !b || u32(b, 0) === MAGIQUE; // (zone illisible : le jeu n'est pas prêt, rien à faire)
   }
   async annoncerHote() {
     const ok = await this._ecrire(OFF.magique, en32(MAGIQUE));
@@ -244,4 +252,4 @@ export class MemoireRom extends MemoireEnsemble {
 }
 
 /** La mémoire du mode pour la page du jeu `emu` (window.__emu), ou null s'il n'y en a pas. */
-export const creerMemoireRom = (emu) => (emu?.read && emu?.writeChecked ? new MemoireRom(emu) : null);
+export const creerMemoireRom = (emu) => (typeof emu === 'function' || (emu?.read && emu?.writeChecked) ? new MemoireRom(emu) : null);

@@ -16,7 +16,7 @@ const E = await import('../shared/ensemble.mjs');
 const PK = await import('../shared/ensemble-pk.mjs');
 const { AppelDesk } = await import('../shared/ensemble-appel.mjs');
 const { PacteDesk } = await import('../shared/ensemble-pacte.mjs');
-const { MemoireFactice, MemoireEnsemble } = await import('../shared/ensemble-mem.mjs');
+const { MemoireFactice } = await import('../shared/ensemble-mem.mjs');
 const { encryptPK4 } = await import('../shared/gen4save.mjs');
 const { RunDoc } = await import('../web/lib/doc.mjs');
 const Hub = await import('../web/lib/ensemble.mjs');
@@ -738,4 +738,132 @@ test('hub : le pacte ressuscite un lien (revive) et en sacrifie un (markDead) da
   assert.equal(x.doc.get('pair:m4-2').state, 'dead');
   assert.equal(pa.disponibles(), 0);
   assert.equal(x.mems.p3.ranimes.length, 1);
+});
+
+// ---- la mémoire réelle, contre une fausse RAM -------------------------------------------------------------------------
+
+const Rom = await import('../web/lib/ensemble-rom.mjs');
+
+/** Un émulateur de papier : 4 Mo de RAM, les écritures sont immédiates. */
+function ramFactice() {
+  const ram = new Uint8Array(0x400000);
+  const emu = {
+    ready: true, ram,
+    read: (a, n) => ram.slice(a - 0x02000000, a - 0x02000000 + n),
+    writeChecked: async (a, b) => { ram.set(b, a - 0x02000000); return true; },
+    fresh: async () => true,
+  };
+  const z = (off) => Rom.ZONE - 0x02000000 + off;
+  const dv = new DataView(ram.buffer);
+  return { emu, ram, z, dv, u32: (off, v) => (v === undefined ? dv.getUint32(z(off), true) : dv.setUint32(z(off), v, true)), u16: (off, v) => dv.setUint16(z(off), v, true), u8: (off, v) => { ram[z(off)] = v; } };
+}
+
+test('mémoire réelle : le mode, la position, les badges, l’état de combat (CONTRAT-ZONE)', async () => {
+  const r = ramFactice();
+  const m = Rom.creerMemoireRom(r.emu);
+  assert.equal(m.actif(), false, 'sans le nombre magique, rien');
+  assert.equal(m.hoteEnPlace(), false);
+  assert.deepEqual(await m.annoncerHote(), { ok: true });
+  assert.equal(r.u32(0), 0x31534e45);
+  assert.equal(m.hoteEnPlace(), true);
+  assert.equal(m.actif(), false, 'la variable 0x405F vaut 0');
+  r.u32(0x28, 1);
+  assert.equal(m.actif(), true);
+  r.u32(0x08, 0);
+  assert.equal(m.lirePosition(), null, 'hors carte');
+  r.u32(0x08, 1);
+  r.u16(0x0c, 321); r.u16(0x0e, 40); r.u16(0x10, 12); r.u16(0x12, 3); r.u8(0x14, 2); r.u8(0x15, 1); r.u8(0x16, 1);
+  assert.deepEqual(m.lirePosition(), { carte: 321, x: 40, z: 12, y: 3, direction: 2, avatar: 1, sexe: 1 });
+  r.u8(0x1c, 0b101); r.u8(0x1d, 0b11); r.u8(0x1e, 1);
+  assert.deepEqual(m.lireBadges(), { johto: 5, kanto: 3, ligue: 1 });
+  assert.deepEqual([m.enCombat(), m.enCombatDresseur(), m.momentSur()], [false, false, true]);
+  r.u32(0x08, 4);
+  assert.deepEqual([m.enCombat(), m.enCombatDresseur(), m.momentSur()], [true, false, false]);
+  r.u32(0x08, 5);
+  assert.deepEqual([m.enCombat(), m.enCombatDresseur()], [true, true]);
+  r.emu.ready = false;
+  assert.equal(m.lirePosition(), null);
+  assert.equal(m.actif(), false);
+});
+
+test('mémoire réelle : coéquipiers et badges des coéquipiers écrits où le contrat les met', async () => {
+  const r = ramFactice();
+  const m = Rom.creerMemoireRom(r.emu);
+  await m.ecrireCoequipiers([{ actif: true, avatar: 1, sexe: 0, carte: 7, x: 5, z: 6, y: 2, direction: 3 }, { actif: false }]);
+  assert.equal(r.ram[r.z(0x30)], 1);
+  assert.equal(r.dv.getUint16(r.z(0x30 + 4), true), 7);
+  assert.equal(r.dv.getUint16(r.z(0x30 + 6), true), 5);
+  assert.equal(r.dv.getUint16(r.z(0x30 + 8), true), 6);
+  assert.equal(r.ram[r.z(0x30 + 12)], 3);
+  assert.equal(r.dv.getUint32(r.z(0x30 + 16), true), 1, 'seq');
+  assert.equal(r.ram[r.z(0x48)], 0, 'le deuxième bloc, inactif');
+  await m.ecrireCoequipiers([{ actif: true, carte: 7, x: 6 }, { actif: false }]);
+  assert.equal(r.dv.getUint32(r.z(0x30 + 16), true), 2, 'seq augmente à chaque écriture');
+  await m.ecrireBadgesEquipe({ johto: 4, kanto: 1, ligue: 1 });
+  assert.deepEqual([...r.ram.slice(r.z(0x60), r.z(0x60) + 4)], [4, 1, 1, 0]);
+});
+
+test('mémoire réelle : le Pokémon prêté de l’appelant, de la demande au retour lu (numéros de séquence)', async () => {
+  const r = ramFactice();
+  const m = Rom.creerMemoireRom(r.emu);
+  r.u32(0x08, 5);
+  assert.equal(m.lireRetourPret(), null);
+  assert.deepEqual(await m.deposerPokemonPrete(PK_AMI), { ok: true });
+  assert.deepEqual([...r.ram.slice(r.z(0x80), r.z(0x80) + 236)], [...PK_AMI]);
+  assert.equal(r.u32(0x70), 1, 'seq_demande');
+  assert.equal(m.lireRetourPret().etat, 'attente');
+  r.u8(0x78, 2); r.u8(0x79, 3);
+  assert.equal(m.lireRetourPret().etat, 'entre');
+  // le combat finit : la ROM remplit le retour, puis seq_fait
+  r.u16(0x344, 33); r.u16(0x346, 90); r.u32(0x348, 5);
+  [4, 9, 10, 10].forEach((v, i) => r.u8(0x34c + i, v));
+  r.u8(0x350, 0);
+  r.u8(0x78, 3); r.u32(0x74, 1);
+  assert.deepEqual(m.lireRetourPret(), { etat: 'fini', emplacement: 3, mode: 0, ko: false, pv: 33, pvMax: 90, statut: 5, pp: [4, 9, 10, 10] });
+  r.u8(0x350, 1); r.u16(0x344, 0);
+  assert.equal(m.lireRetourPret().ko, true);
+  await m.acquitterRetourPret();
+  assert.equal(m.lireRetourPret(), null, 'lu une fois, oublié (même après un redémarrage de SoulDew)');
+  // un prêt refusé ; hors combat de dresseur, la mémoire ne dépose rien
+  r.u32(0x08, 1);
+  assert.deepEqual(await m.deposerPokemonPrete(PK_AMI), { ok: false, erreur: 'pasdresseur' });
+  r.u32(0x08, 5);
+  await m.deposerPokemonPrete(PK_AMI);
+  r.u8(0x78, 4);
+  assert.equal(m.lireRetourPret().etat, 'refuse');
+});
+
+test('mémoire réelle : l’équipe de l’ami (hors contrat) – réserver, restituer, relever', async () => {
+  const r = ramFactice();
+  const m = Rom.creerMemoireRom(r.emu);
+  const base = 0x02300000;
+  r.dv.setUint32(Rom.EQUIPE.pointeur - 0x02000000, base, true);
+  const mets = (pks) => { r.dv.setUint32(base - 0x02000000 + Rom.EQUIPE.nombre, pks.length, true); pks.forEach((pk, i) => r.ram.set(pk, base - 0x02000000 + Rom.EQUIPE.premier + i * 236)); };
+  const KO = mkPk({ pid: 0x33334444, pv: 0, pvMax: 60, statut: 3 });
+  mets([PK_AMI, PK_AUTRE, KO]);
+  r.u32(0x08, 1);
+  assert.deepEqual(m.lireEquipe().map((x) => [x.index, x.espece, x.ko]), [[0, 133, false], [1, 6, false], [2, 25, true]]);
+  const res = await m.reserverPokemon(0);
+  assert.deepEqual([res.ok, [...res.pk]], [true, [...PK_AMI]]);
+  assert.deepEqual(m.lireEquipe().map((x) => x.espece), [6, 25], 'le Pokémon n’est plus dans l’équipe');
+  assert.deepEqual(await m.reserverPokemon(9), { ok: false, erreur: 'absent' });
+  r.u32(0x08, 5);
+  assert.equal((await m.reserverPokemon(0)).erreur, 'unsafe', 'pas en plein combat');
+  r.u32(0x08, 1);
+  assert.deepEqual(await m.restituerPokemon(PK_AMI), { ok: true });
+  assert.deepEqual(m.lireEquipe().map((x) => x.espece), [6, 25, 133]);
+  assert.deepEqual(await m.restituerPokemon(PK_AMI), { ok: true }, 'rejoué : pas de doublon');
+  assert.equal(m.lireEquipe().length, 3);
+  // relever : PV pleins, altération ôtée
+  assert.deepEqual(await m.ranimer(PK.lirePk(KO).cle), { ok: true });
+  const l = m.lireEquipe().find((x) => x.espece === 25);
+  assert.deepEqual([l.pv, l.ko], [60, false]);
+  assert.equal(PK.lirePk(m.lireEquipe().find((x) => x.espece === 25).pk).statut, 0);
+  assert.deepEqual(await m.ranimer('00000000-1-1'), { ok: true }, 'pas dans l’équipe : rien à faire');
+  // équipe pleine : la restitution attend
+  mets([PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE]);
+  assert.equal((await m.restituerPokemon(PK_AMI)).erreur, 'pleine');
+  // une structure qui bouge (somme de contrôle fausse) : on ne touche à rien
+  r.ram[base - 0x02000000 + Rom.EQUIPE.premier + 100] ^= 0xff;
+  assert.deepEqual(m.lireEquipe(), []);
 });

@@ -293,6 +293,11 @@ export class EnsembleHub {
 
   tick() {
     const now = this.now();
+    // le nombre magique de l'hôte : écrit dès que le jeu est prêt, réécrit après une réinitialisation (même si le mode est encore inactif)
+    if (this.mem && now - (this.annonceAt || 0) >= 1000 && !this.mem.hoteEnPlace?.()) {
+      this.annonceAt = now;
+      Promise.resolve(this.mem.annoncerHote?.()).catch(() => {});
+    }
     if (this.actif() && this.mem) {
       const e = this.envoye;
       // mes badges : à chaque changement, et de temps en temps (aussi par le relais : la porte s'ouvre sans lien direct)

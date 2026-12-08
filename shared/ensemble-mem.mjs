@@ -18,6 +18,8 @@ export class MemoireEnsemble {
   // ---- le mode ------------------------------------------------------------------------------------------------------
   /** Le mode Ensemble est-il choisi dans cette partie (variable 0x405F = champ 0x028 de la zone) ET la zone vit-elle ? */
   actif() { return false; }
+  /** Le nombre magique de l'hôte est-il en place ? (faux : il faut `annoncerHote`, au début ou après une réinitialisation) */
+  hoteEnPlace() { return true; }
   /** Écrit (ou réécrit) le nombre magique ENS1 de la zone : à la connexion et après une réinitialisation de l'émulateur. */
   async annoncerHote() { return { ok: false, erreur: 'nonbranche' }; }
 
