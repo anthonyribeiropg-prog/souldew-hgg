@@ -80,3 +80,11 @@
 .pt-chips .chip.warn { color: var(--warn-ink); }
 .pt-invite > summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
 .together-entry .row { flex-wrap: wrap; }
+
+/* Ensemble mode (views/ensemble.mjs): the call-a-friend and pact cards share the playing-together cards above */
+.ens-equipe .tg-item { gap: 8px; }
+.ens-equipe .sprite { flex: none; }
+.ens-votes { gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.ens-vote.ok { background: color-mix(in srgb, var(--ok-ink) 14%, transparent); }
+.ens-vote.bad { background: color-mix(in srgb, var(--bad-ink) 14%, transparent); }
+.ens-appel, .ens-pacte-btn { align-self: flex-start; }

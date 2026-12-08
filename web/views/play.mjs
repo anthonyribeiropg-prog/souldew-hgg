@@ -84,6 +84,9 @@ import { raidFor } from '../lib/raid.mjs';
 import { RaidDock, useRaidShown } from './raid.mjs';
 import { useTogether, makeBag, gameWhy, giftsAllowed } from '../lib/together.mjs';
 import { GiftDialog, WatchModal, BattleStrip, PingButton, giftWhyText } from './together.mjs';
+import { AppelAmiButton, PacteButton } from './ensemble.mjs';
+import { useEnsemble } from '../lib/ensemble.mjs';
+import { creerMemoireRom } from '../lib/ensemble-rom.mjs';
 /**
  * What each shortcut of Settings › Controls does (lib/controls.mjs HOTKEYS – one entry each, test/controls.test.mjs
  * checks that none is missing and that the play view acts on no key of its own): `a` = the session's actions.
@@ -1923,6 +1926,17 @@ export function GameSession({ session, mode }) {
       tg.setLocal({});
     };
   }, [tg, ownGame]);
+  // Ensemble mode (lib/ensemble.mjs): the game's memory zone (CONTRAT-ZONE.md) and whether the game really runs (the call's delay)
+  const ens = useEnsemble(isRun && !solo ? link : null);
+  useEffect(() => {
+    if (!ens || !ownGame) return undefined;
+    ens.setMemoire(creerMemoireRom(() => emu()));
+    ens.setSource(() => { const e = emu(); return { pret: !!e?.ready, pause: !!e?.paused?.(), images: e?.frames?.() }; });
+    return () => {
+      ens.setMemoire(null);
+      ens.setSource(null);
+    };
+  }, [ens, ownGame]);
   /** Watch a partner: their window over the play area (the partner screens' picture, with the battle under it), else a panel. */
   const watchPartner = (slot) => {
     if (partnersShownRef.current) pl.pop(slot);
@@ -2380,7 +2394,8 @@ ${!target.link && html`          ${btn(paused ? 'resume' : 'pause', t('keys.paus
       onResync=${isRun && !isTogether(manifest) && ['live', 'searching'].includes(liveState.status) ? resync : null}
       extra=${html`${worldShow && html`<${WorldToggle} on=${worldOn} onChange=${setWorldOn} live=${worldNear} why=${worldWhyNow ? worldWhyText(worldWhyNow, worldWhySlots(worldWhyNow, worldPartners).map((s) => names?.[s]?.name || s.toUpperCase())) : ''}
           note=${worldPage?.why === 'checking' ? t('world.checking', 'checking where you stand …') : ''} follow=${followOn} onFollow=${worldOwnFollow && worldPage?.ok && worldPage.why !== 'unsafe' ? setFollowOn : null} />`}
-        ${ownGame && html`<${PingButton} />`}`} />
+        ${ownGame && html`<${PingButton} />`}
+        ${ownGame && html`<${AppelAmiButton} /><${PacteButton} />`}`} />
     ${liveState.status === 'unsupported' && html`<span class="small muted">${isRun
       ? t('play.liveUnsupportedRun', 'This ROM isn’t in the memory table (other language or a hack with a changed layout). The run still works – enter catches by hand.')
       : t('play.liveNoneSolo', 'Live tracking reads Pokémon games – this one plays without it.')}</span>`}
