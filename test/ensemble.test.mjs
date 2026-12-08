@@ -830,6 +830,8 @@ test('mémoire réelle : le Pokémon prêté de l’appelant, de la demande au r
   r.u32(0x08, 5);
   await m.deposerPokemonPrete(PK_AMI);
   r.u8(0x78, 4);
+  assert.equal(m.lireRetourPret().etat, 'attente', 'un état 4 dont seq_fait n’est pas la demande en cours est celui d’avant');
+  r.u32(0x74, r.u32(0x70)); // la ROM : seq_fait = seq_demande
   assert.equal(m.lireRetourPret().etat, 'refuse');
 });
 
@@ -866,4 +868,20 @@ test('mémoire réelle : l’équipe de l’ami (hors contrat) – réserver, re
   // une structure qui bouge (somme de contrôle fausse) : on ne touche à rien
   r.ram[base - 0x02000000 + Rom.EQUIPE.premier + 100] ^= 0xff;
   assert.deepEqual(m.lireEquipe(), []);
+});
+
+test('mémoire réelle : le sprite d’un coéquipier est toujours de la liste blanche, distinct d’un joueur à l’autre, jamais changé', async () => {
+  const r = ramFactice();
+  const m = Rom.creerMemoireRom(r.emu);
+  const lire = (i) => r.ram[r.z(0x30 + i * 24 + 2)] | (r.ram[r.z(0x30 + i * 24 + 3)] << 8);
+  const co = (slot, extra = {}) => ({ actif: true, slot, carte: 5, x: 1, z: 2, y: 0, direction: 1, avatar: 2, sexe: 1, ...extra });
+  await m.ecrireCoequipiers([co('p2'), co('p3')]);
+  const a = [lire(0), lire(1)];
+  assert.ok(a.every((s) => Rom.SPRITES_SURS.includes(s)));
+  assert.notEqual(a[0], a[1]);
+  await m.ecrireCoequipiers([co('p2', { avatar: 0, sexe: 0, x: 9 }), co('p3', { avatar: 1 })]);
+  assert.deepEqual([lire(0), lire(1)], a, 'ni l’avatar (vélo, surf) ni le sexe ne changent le sprite');
+  await m.ecrireCoequipiers([co('p2', { sprite: 27 }), co('p3', { sprite: 4 })]);
+  assert.equal(lire(0), a[0], 'un numéro hors liste blanche (27 bloque le jeu) est ignoré');
+  assert.equal(lire(1), 4);
 });

@@ -330,7 +330,7 @@ export class EnsembleHub {
     const liste = autres.slice(0, 2).map((s) => {
       const p = this.positions.get(s);
       const frais = p && now - p.at < ENS.staleMs;
-      return frais ? { actif: true, ...p.pos } : { actif: false, avatar: 0, sexe: 0, carte: 0, x: 0, z: 0, y: 0, direction: 0 };
+      return frais ? { actif: true, slot: s, ...p.pos } : { actif: false, avatar: 0, sexe: 0, carte: 0, x: 0, z: 0, y: 0, direction: 0 };
     });
     while (liste.length < 2) liste.push({ actif: false, avatar: 0, sexe: 0, carte: 0, x: 0, z: 0, y: 0, direction: 0 });
     const ck = JSON.stringify(liste);

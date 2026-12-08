@@ -6,13 +6,11 @@
 // de l'émulateur) ; la ROM lit la zone une fois par image. Échange par numéros de séquence : on remplit les données,
 // PUIS on augmente `seq` ; l'autre ne lit qu'après avoir vu `seq` changer.
 //
-// À VÉRIFIER / À BRANCHER quand la ROM existe (tout est marqué « ⚠ ») :
-//   ⚠ 1  la position du `seq` dans un bloc de coéquipier (le contrat dit « seq (u32) » après `direction` et un octet
-//        réservé, donc 14 ; une structure C alignée le met à 16 : ici 16, constante BLOC.seq) ;
-//   ⚠ 2  les identifiants de sprite des coéquipiers (`spriteDe` : provisoire) ;
-//   ⚠ 3  l'état « 4 refusé » met-il `seq_fait` à jour ? (ici : on ne le suppose pas) ;
-//   ⚠ 4  l'octet d'acquittement de l'hôte (0x3F8, dans la réserve du contrat) ;
-//   ⚠ 5  HORS CONTRAT v1 : `reserverPokemon`, `restituerPokemon`, `ranimer` (l'équipe de l'AMI) : faits ici en modifiant
+// À VÉRIFIER / À BRANCHER quand la ROM existe (voir ci-dessous) :
+//   Établi par l'agent ROM (essais DeSmuME) : `seq` d'un bloc au décalage 16 (la ROM ne le lit pas : elle relit tout à
+//   chaque image) ; en état 4 (refusé) seq_fait = seq_demande ; 0x3F8 = acquittement de l'hôte ; sprites : liste blanche
+//   (`SPRITES_SURS`) ; l'équipe de l'ami ne se modifie que quand l'état vaut 1 (libre). Pas encore vérifié avec melonDS :
+//   HORS CONTRAT v1 : `reserverPokemon`, `restituerPokemon`, `ranimer` (l'équipe de l'AMI) : faits ici en modifiant
 //        directement l'équipe dans la RAM de la sauvegarde (pointeur 0x02111880 + 0xA0 : capacité, 0xA4 : nombre, 0xA8 :
 //        Pokémon, 236 octets chacun, comme shared/data/addresses.json « heartgold_us »), à un moment sûr, avec
 //        relecture. NON VÉRIFIÉ sur la ROM : à remplacer par des commandes de la ROM (reperage-rom.md : « retirer
@@ -31,18 +29,29 @@ export const OFF = {
   misDeCote: 0x16c, // 236 (R)
   preteFin: 0x258, // 236 (R)
   retour: 0x344, // PV u16, PV max u16, statut u32, PP × 4, K.O. u8
-  acquittement: 0x3f8, // ⚠ 4  (hôte) : le numéro de demande dont le retour a été lu
+  acquittement: 0x3f8, // (hôte) : le numéro de demande dont le retour a été lu
 };
 /** Un bloc de coéquipier : 24 octets. */
-export const BLOC = { taille: 24, actif: 0, sprite: 2, carte: 4, x: 6, z: 8, y: 10, direction: 12, seq: 16 /* ⚠ 1 */ };
+export const BLOC = { taille: 24, actif: 0, sprite: 2, carte: 4, x: 6, z: 8, y: 10, direction: 12, seq: 16  };
 /** L'état de la ROM (0x008). */
 export const ETAT = { horsCarte: 0, libre: 1, script: 2, menu: 3, sauvage: 4, dresseur: 5 };
 
-/** Les emplacements de l'équipe dans la sauvegarde en RAM (⚠ 5). */
+/** Les emplacements de l'équipe dans la sauvegarde en RAM (hors contrat). */
 export const EQUIPE = { pointeur: 0x02111880, capacite: 0xa0, nombre: 0xa4, premier: 0xa8 };
 
-/** ⚠ 2  Le sprite d'un coéquipier d'après l'état de son avatar (marche, vélo, surf) et son sexe : PROVISOIRE. */
-export const spriteDe = (avatar, sexe) => ((sexe ? 1 : 0) << 4) | (avatar & 0x0f);
+/**
+ * Les sprites de terrain que la ROM accepte pour un coéquipier (LISEZMOI de la ROM : un numéro absent de la table du jeu,
+ * ex. 27, BLOQUE le jeu ; changer de sprite des dizaines de fois sur une carte le sature aussi). Liste blanche de sprites
+ * de dresseurs vérifiés (constants/sprites.h de pokeheartgold, bits de `sprites_ok` de la ROM) : garçons 3-5, filles 6-8,
+ * hommes 9-11, femmes 12-14.
+ */
+export const SPRITES_SURS = [3, 6, 9, 12, 4, 7, 10, 13, 5, 8, 11, 14];
+const SLOTS = ['p1', 'p2', 'p3', 'p4'];
+/** Le sprite d'un coéquipier : choisi une fois par joueur d'après son emplacement (distinct d'un joueur à l'autre), jamais changé. */
+export const spriteDe = (slot) => {
+  const i = SLOTS.indexOf(slot);
+  return SPRITES_SURS[(i < 0 ? 0 : i) % SPRITES_SURS.length];
+};
 
 const u8 = (b, o) => b[o];
 const u16 = (b, o) => b[o] | (b[o + 1] << 8);
@@ -126,7 +135,7 @@ export class MemoireRom extends MemoireEnsemble {
       const c = liste[i] || { actif: false };
       const b = new Uint8Array(BLOC.taille);
       b[BLOC.actif] = c.actif ? 1 : 0;
-      b.set(en16(spriteDe(c.avatar | 0, c.sexe | 0)), BLOC.sprite);
+      b.set(en16(SPRITES_SURS.includes(c.sprite) ? c.sprite : spriteDe(c.slot)), BLOC.sprite);
       b.set(en16(c.carte | 0), BLOC.carte);
       b.set(en16(c.x | 0), BLOC.x);
       b.set(en16(c.z | 0), BLOC.z);
@@ -164,8 +173,11 @@ export class MemoireRom extends MemoireEnsemble {
     const etat = u8(b, 8);
     if (!demande || u32(ack, 0) === demande) return null; // rien demandé, ou déjà lu
     const base = { emplacement: u8(b, 9), mode: u8(b, 10), ko: false, pv: 0, pvMax: 0, statut: 0, pp: [0, 0, 0, 0] };
+    // (la ROM met seq_fait = seq_demande en fin de combat ET en refus : un état 3 ou 4 dont seq_fait n'est pas la demande
+    // en cours est celui du prêt d'avant, lu avant que la ROM ait vu le nouveau numéro)
+    if ((etat === 3 || etat === 4) && fait !== demande) return { ...base, etat: 'attente' };
     if (etat === 4) return { ...base, etat: 'refuse' };
-    if (etat === 3 && fait === demande) {
+    if (etat === 3) {
       const r = this._lire(OFF.retour, 16);
       if (!r) return null;
       return { ...base, etat: 'fini', pv: u16(r, 0), pvMax: u16(r, 2), statut: u32(r, 4), pp: [r[8], r[9], r[10], r[11]], ko: r[12] === 1 };
@@ -178,7 +190,7 @@ export class MemoireRom extends MemoireEnsemble {
     return (await this._ecrire(OFF.acquittement, en32(u32(b, 0)))) ? { ok: true } : { ok: false, erreur: 'ecriture' };
   }
 
-  // ---- l'équipe (lecture : mon équipe ; écriture : ⚠ 5, hors contrat) ----------------------------------------------------
+  // ---- l'équipe (lecture : mon équipe ; écriture : hors contrat) ----------------------------------------------------
   _base() {
     const p = this.emu?.ready ? this.emu.read?.(EQUIPE.pointeur, 4) : null;
     const base = p ? u32(p, 0) : 0;
