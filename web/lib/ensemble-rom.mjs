@@ -53,6 +53,12 @@ export const spriteDe = (slot) => {
   return SPRITES_SURS[(i < 0 ? 0 : i) % SPRITES_SURS.length];
 };
 
+/**
+ * L'émulateur vit dans un iframe : ses `read` rendent des Uint8Array d'AUTRE royaume (realm) que ceux de cette page, et
+ * `x instanceof Uint8Array` y est faux. On recopie tout ce qu'il rend dans un tableau d'ici (trouvé en vrai : l'équipe
+ * de l'ami était toujours « illisible », donc rien ne pouvait être prêté).
+ */
+const local = (b) => (b ? Uint8Array.from(b) : null);
 const u8 = (b, o) => b[o];
 const u16 = (b, o) => b[o] | (b[o + 1] << 8);
 const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
@@ -77,7 +83,7 @@ export class MemoireRom extends MemoireEnsemble {
 
   // ---- lecture / écriture brutes ----------------------------------------------------------------------------------------
   _lire(off, n) {
-    return this.emu?.ready ? this.emu.read?.(ZONE + off, n) || null : null;
+    return this.emu?.ready ? local(this.emu.read?.(ZONE + off, n)) : null;
   }
   async _ecrire(off, octets) {
     try {
@@ -154,7 +160,7 @@ export class MemoireRom extends MemoireEnsemble {
 
   // ---- l'appelant : le Pokémon prêté ------------------------------------------------------------------------------------
   async deposerPokemonPrete(pk) {
-    if (!(pk instanceof Uint8Array) || pk.length !== PK_TAILLE) return { ok: false, erreur: 'pk' };
+    if (!pkValide(pk)) return { ok: false, erreur: 'pk' };
     if (!this.enCombatDresseur()) return { ok: false, erreur: 'pasdresseur' };
     if (!(await this._ecrire(OFF.preteEnvoi, pk))) return { ok: false, erreur: 'ecriture' };
     const a = this._lire(OFF.appel, 4);
@@ -192,19 +198,19 @@ export class MemoireRom extends MemoireEnsemble {
 
   // ---- l'équipe (lecture : mon équipe ; écriture : hors contrat) ----------------------------------------------------
   _base() {
-    const p = this.emu?.ready ? this.emu.read?.(EQUIPE.pointeur, 4) : null;
+    const p = this.emu?.ready ? local(this.emu.read?.(EQUIPE.pointeur, 4)) : null;
     const base = p ? u32(p, 0) : 0;
     return base >= 0x02000000 && base < 0x02400000 ? base : 0;
   }
   _equipeBrute() {
     const base = this._base();
     if (!base) return null;
-    const n = this.emu.read(base + EQUIPE.nombre, 4);
+    const n = local(this.emu.read(base + EQUIPE.nombre, 4));
     const nb = n ? u32(n, 0) : 0;
     if (nb < 0 || nb > 6) return null;
     const out = [];
     for (let i = 0; i < nb; i++) {
-      const pk = this.emu.read(base + EQUIPE.premier + i * PK_TAILLE, PK_TAILLE);
+      const pk = local(this.emu.read(base + EQUIPE.premier + i * PK_TAILLE, PK_TAILLE));
       if (!pk || !pkValide(pk)) return null; // (la structure bouge : on ne touche à rien)
       out.push(pk);
     }
@@ -222,8 +228,8 @@ export class MemoireRom extends MemoireEnsemble {
   async _poserEquipe(base, pks) {
     const bloc = new Uint8Array(6 * PK_TAILLE);
     pks.forEach((pk, i) => bloc.set(pk, i * PK_TAILLE));
-    const avant = this.emu.read(base + EQUIPE.premier, 6 * PK_TAILLE);
-    const nbAvant = this.emu.read(base + EQUIPE.nombre, 4);
+    const avant = local(this.emu.read(base + EQUIPE.premier, 6 * PK_TAILLE));
+    const nbAvant = local(this.emu.read(base + EQUIPE.nombre, 4));
     const ok = (await this.emu.writeChecked(base + EQUIPE.premier, bloc)) && (await this.emu.writeChecked(base + EQUIPE.nombre, en32(pks.length)));
     const relu = ok && (await this.emu.fresh()) ? this._equipeBrute() : null;
     if (relu && relu.pks.length === pks.length && relu.pks.every((p, i) => p.every((v, j) => v === pks[i][j]))) return true;

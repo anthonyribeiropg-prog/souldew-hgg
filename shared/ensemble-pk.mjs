@@ -17,7 +17,8 @@ const w32 = (b, o, v) => { b[o] = v & 0xff; b[o + 1] = (v >>> 8) & 0xff; b[o + 2
 
 /** Les octets sont-ils bien une structure d'équipe (236 octets, somme de contrôle juste) ? */
 export function pkValide(pk) {
-  return pk instanceof Uint8Array && pk.length === PK_TAILLE && decryptPK4(pk).checksumOk;
+  // (ArrayBuffer.isView : un tableau venu d'un iframe, comme ceux de l'émulateur, n'est pas `instanceof Uint8Array` ici)
+  return ArrayBuffer.isView(pk) && pk.length === PK_TAILLE && decryptPK4(pk).checksumOk;
 }
 
 /** La clé d'un Pokémon pour SoulDew (même forme que shared/live/parse.mjs : `pid-tid-sid`, pid sur 8 chiffres hexa). */

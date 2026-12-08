@@ -885,3 +885,18 @@ test('mémoire réelle : le sprite d’un coéquipier est toujours de la liste b
   assert.equal(lire(0), a[0], 'un numéro hors liste blanche (27 bloque le jeu) est ignoré');
   assert.equal(lire(1), 4);
 });
+
+test('mémoire réelle : l’émulateur vit dans un iframe (autre royaume) : ses tableaux sont recopiés, l’équipe de l’ami reste lisible', async () => {
+  const vm = await import('node:vm');
+  const r = ramFactice();
+  const base = 0x02300000;
+  r.dv.setUint32(Rom.EQUIPE.pointeur - 0x02000000, base, true);
+  r.dv.setUint32(base - 0x02000000 + Rom.EQUIPE.nombre, 1, true);
+  r.ram.set(PK_AMI, base - 0x02000000 + Rom.EQUIPE.premier);
+  // un `read` qui rend des Uint8Array d'un autre contexte V8, comme celui de l'iframe du lecteur
+  const autre = (a, n) => vm.runInNewContext('(b) => Uint8Array.from(b)')(r.ram.slice(a - 0x02000000, a - 0x02000000 + n));
+  assert.equal(autre(0x02000000, 4) instanceof Uint8Array, false, 'le piège est bien posé');
+  const m = Rom.creerMemoireRom({ ...r.emu, read: autre });
+  assert.equal(m.lireEquipe().length, 1);
+  assert.equal(typeof m.lireEquipe()[0].espece, 'number');
+});
