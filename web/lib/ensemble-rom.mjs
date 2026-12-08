@@ -1,7 +1,7 @@
 // ============================================================================================================================
 //  MODE « ENSEMBLE » – L'IMPLÉMENTATION RÉELLE DE L'ACCÈS MÉMOIRE (le SEUL fichier qui connaisse les adresses de la ROM)
 // ============================================================================================================================
-// D'après D:\test\Patch-ensemble\CONTRAT-ZONE.md (version 1) : une zone de 1 Kio en RAM principale, 0x023DFC00 – 0x023DFFFF,
+// D'après le contrat de zone ROM ↔ SoulDew (version 1) : une zone de 1 Kio en RAM principale, 0x023DFC00 – 0x023DFFFF,
 // petit-boutiste ; H = écrit par l'hôte (SoulDew, `__emu.write`), R = écrit par la ROM. La RAM est lue à 10 Hz (le miroir
 // de l'émulateur) ; la ROM lit la zone une fois par image. Échange par numéros de séquence : on remplit les données,
 // PUIS on augmente `seq` ; l'autre ne lit qu'après avoir vu `seq` changer.

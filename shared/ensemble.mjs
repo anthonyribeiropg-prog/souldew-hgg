@@ -1,5 +1,5 @@
 // Mode « Ensemble » (Soul Link à trois, coopératif) : le protocole réseau, le délai de l'Appel à un ami, les badges.
-// Voir D:\test\Patch-ensemble\PLAN-ENSEMBLE.md pour les règles, CONTRAT-ZONE.md pour la zone partagée avec la ROM.
+// Voir le plan du mode Ensemble (dépôt de la ROM) pour les règles, CONTRAT-ZONE.md pour la zone partagée avec la ROM.
 // La partie navigateur est web/lib/ensemble.mjs (un concentrateur par liaison de la partie), l'interface web/views/ensemble.mjs.
 //
 // Ce module n'a pas de navigateur : validation des messages (ils viennent du réseau), horloge du délai, calcul des badges.
