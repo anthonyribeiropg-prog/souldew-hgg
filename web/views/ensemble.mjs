@@ -1,4 +1,4 @@
-// Mode « Ensemble » (Soul Link à trois) : ce que l'application montre – les cartes de l'Appel à un ami et du Pacte
+// Mode « Ensemble » (Soul Link de 2 à 4 joueurs) : ce que l'application montre – les cartes de l'Appel à un ami et du Pacte
 // (partout dans l'application, comme celles de « jouer ensemble »), le bouton « Appeler un ami » de la vue Play (visible
 // seulement en combat de dresseur, une fois le délai écoulé) et le bouton du Pacte. Le concentrateur est web/lib/ensemble.mjs.
 import { html, useState, useEffect } from '/vendor/htm-preact.mjs';
@@ -55,8 +55,8 @@ export function pacteWhyText(why) {
   return {
     off: t('ens.pw.off', 'Ensemble mode is off in this game.'),
     occupe: t('ens.pw.busy', 'A pact is already being decided.'),
-    absent: t('ens.pw.absent', 'All three players must be online.'),
-    badge: t('ens.pw.badge', 'No pact left: one per badge all three of you have.'),
+    absent: t('ens.pw.absent', 'All players must be online.'),
+    badge: t('ens.pw.badge', 'No pact left: one per badge all of you have.'),
     aucunmort: t('ens.pw.nodead', 'No dead link to bring back.'),
     aucunvivant: t('ens.pw.noalive', 'No living link to sacrifice.'),
     lien: t('ens.pw.link', 'These links can’t be used for a pact.'),
@@ -149,7 +149,7 @@ function PretCard({ x, doc, manifest }) {
   </section>`;
 }
 
-/** Le vote du Pacte : trois pastilles, ma réponse. */
+/** Le vote du Pacte : une pastille par joueur, ma réponse. */
 function PacteCard({ h, p, me, doc, manifest }) {
   const lien = (a) => areaName(doc, manifest, a);
   const slots = h.slots();
@@ -158,7 +158,7 @@ function PacteCard({ h, p, me, doc, manifest }) {
   const fin = p.end ? (p.end === 'done' ? t('ens.pact.done', 'The pact is sealed.') : pacteWhyText(p.why)) : null;
   return html`<section class=${`tg-card ens-pacte ${p.end === 'done' ? 'ok' : p.end ? 'bad' : ''}`} style=${`--c:${color(p.par)}`} aria-live="assertive">
     <h4><${Icon} name="grave" size=${14} /><span class="grow">${t('ens.pact.title', 'Resurrection pact')}</span>${!p.end && html`<span class="tg-what mono">${minutes(reste)}</span>`}</h4>
-    <div class="tg-say">${t('ens.pact.what', '{name} proposes: bring back {back} and sacrifice {give}. All three Pokémon of {give} die.', { name: nameOf(doc, manifest, p.par), back: lien(p.ret), give: lien(p.vie) })}</div>
+    <div class="tg-say">${t('ens.pact.what', '{name} proposes: bring back {back} and sacrifice {give}. All the Pokémon of {give} die.', { name: nameOf(doc, manifest, p.par), back: lien(p.ret), give: lien(p.vie) })}</div>
     <div class="row ens-votes">${slots.map((s) => html`<span class=${`tg-chip ens-vote ${etat(s)}`}>${nameOf(doc, manifest, s)}: ${p.votes[s] === true ? '✓' : p.votes[s] === false ? '✗' : '…'}</span>`)}</div>
     ${fin && html`<div class="tg-say">${fin}</div>`}
     ${!p.end && p.phase === 'vote' && p.votes[me] === undefined && html`<div class="row tg-actions">
@@ -218,7 +218,7 @@ export function PacteButton() {
   const why = h.pacte.pourquoi();
   const n = h.pacte.disponibles();
   return html`<button type="button" class="btn small ghost tg-ping ens-pacte-btn" disabled=${!!why} onClick=${() => setOuvert(true)}
-    title=${why ? pacteWhyText(why) : t('ens.pact.hint', 'Bring a dead link back by sacrificing a living one – all three of you must agree.')}>
+    title=${why ? pacteWhyText(why) : t('ens.pact.hint', 'Bring a dead link back by sacrificing a living one – every player must agree.')}>
     <${Icon} name="grave" size=${12} />${t('ens.pact.button', 'Pact ({n})', { n })}</button>
     ${ouvert && html`<${PacteDialog} onClose=${() => setOuvert(false)} />`}`;
 }
@@ -242,7 +242,7 @@ export function PacteDialog({ onClose }) {
     footer=${html`<button class="btn ghost" onClick=${onClose}>${t('common.cancel', 'Cancel')}</button>
       <button class="btn primary" disabled=${!ret || !vie} onClick=${proposer}>${t('ens.pact.propose', 'Propose to the team')}</button>`}>
     <div class="stack">
-      <p class="small muted">${t('ens.pact.how', 'One pact for each badge all three of you have. All three players must accept; the three Pokémon of the sacrificed link die.')}</p>
+      <p class="small muted">${t('ens.pact.how', 'One pact for each badge all of you have. Every player must accept; all the Pokémon of the sacrificed link die.')}</p>
       <h4 class="small">${t('ens.pact.back', 'Bring back')}</h4>${liste(morts, ret, setRet)}
       <h4 class="small">${t('ens.pact.give', 'Sacrifice')}</h4>${liste(vivants, vie, setVie)}
       ${err && html`<p class="small warning" role="alert">${err}</p>`}

@@ -24,6 +24,7 @@ export const MAGIQUE = 0x31534e45; // « ENS1 »
 export const OFF = {
   magique: 0x000, images: 0x004, etat: 0x008, pos: 0x00c, badges: 0x01c, bsys: 0x020, varEnsemble: 0x028,
   coequipiers: 0x030, badgesEquipe: 0x060,
+  coequipier3: 0x360, // troisième coéquipier, partie à quatre (contrat v2)
   appel: 0x070, // seq_demande u32 (H), seq_fait u32 (R), état u8, emplacement u8, mode u8
   preteEnvoi: 0x080, // 236 (H)
   misDeCote: 0x16c, // 236 (R)
@@ -33,6 +34,10 @@ export const OFF = {
 };
 /** Un bloc de coéquipier : 24 octets. */
 export const BLOC = { taille: 24, actif: 0, sprite: 2, carte: 4, x: 6, z: 8, y: 10, direction: 12, seq: 16  };
+/** Le nombre de coéquipiers que la ROM affiche : parties de 2 à 4 joueurs. */
+export const COEQUIPIERS = 3;
+/** Le décalage du bloc du coéquipier i (0, 1 : à la suite en 0x030 ; 2 : en 0x360). */
+export const adresseBloc = (i) => (i < 2 ? OFF.coequipiers + i * BLOC.taille : OFF.coequipier3);
 /** L'état de la ROM (0x008). */
 export const ETAT = { horsCarte: 0, libre: 1, script: 2, menu: 3, sauvage: 4, dresseur: 5 };
 
@@ -73,7 +78,7 @@ export class MemoireRom extends MemoireEnsemble {
   constructor(emu) {
     super();
     this.source = emu; // l'émulateur, ou une fonction qui le rend (la page du jeu peut se charger après)
-    this.seqBloc = [0, 0]; // les `seq` des deux blocs de coéquipiers (nous les écrivons)
+    this.seqBloc = [0, 0, 0]; // les `seq` des trois blocs de coéquipiers (nous les écrivons)
     this.dernier = { images: null, at: 0 };
   }
 
@@ -137,7 +142,7 @@ export class MemoireRom extends MemoireEnsemble {
   // ---- les coéquipiers ----------------------------------------------------------------------------------------------------
   async ecrireCoequipiers(liste) {
     let tout = true;
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < COEQUIPIERS; i++) {
       const c = liste[i] || { actif: false };
       const b = new Uint8Array(BLOC.taille);
       b[BLOC.actif] = c.actif ? 1 : 0;
@@ -149,7 +154,7 @@ export class MemoireRom extends MemoireEnsemble {
       b[BLOC.direction] = c.direction & 7;
       this.seqBloc[i] = (this.seqBloc[i] + 1) >>> 0;
       b.set(en32(this.seqBloc[i]), BLOC.seq); // (les données puis `seq`, dans la même écriture : la ROM voit le tout entre deux images)
-      tout = (await this._ecrire(OFF.coequipiers + i * BLOC.taille, b)) && tout;
+      tout = (await this._ecrire(adresseBloc(i), b)) && tout;
     }
     return tout ? { ok: true } : { ok: false, erreur: 'ecriture' };
   }

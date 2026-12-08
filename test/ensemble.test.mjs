@@ -590,7 +590,8 @@ test('pacte : le proposeur s’arrête au milieu – un autre ordinateur termine
 
 const MANIFEST = { id: 'run1', game: { code: 'IPKE', system: 'nds' }, players: { p1: { name: 'Sam' }, p2: { name: 'Tim' }, p3: { name: 'Lou' } }, slots: ['p1', 'p2', 'p3'] };
 
-function tripleHub({ actif = true } = {}) {
+function tripleHub({ actif = true, manifest = MANIFEST } = {}) {
+  const MANIFEST = manifest;
   const doc = new RunDoc('t');
   doc.by = 'a';
   doc._persistSoon = () => {};
@@ -650,8 +651,8 @@ test('hub : positions (≤ 10 Hz, seulement si changées), badges, coéquipiers 
   await x.tick();
   await x.tick();
   const p1 = x.mems.p1;
-  assert.equal(p1.coequipiers.length, 2);
-  assert.deepEqual(p1.coequipiers.map((c) => [c.actif, c.carte, c.x]), [[true, 1, 10], [true, 1, 10]]);
+  assert.equal(p1.coequipiers.length, 3);
+  assert.deepEqual(p1.coequipiers.map((c) => [c.actif, c.carte, c.x]), [[true, 1, 10], [true, 1, 10], [false, 0, 0]], 'partie à trois : le troisième bloc reste vide');
   assert.deepEqual(p1.minima, { johto: 1, kanto: 0, ligue: 0 }, 'le minimum des deux autres : p2 (3) et p3 (1)');
   assert.deepEqual(x.mems.p3.minima, { johto: 2, kanto: 0, ligue: 0 });
   assert.equal(x.hubs.p1.communs(), 1);
@@ -799,6 +800,12 @@ test('mémoire réelle : coéquipiers et badges des coéquipiers écrits où le 
   assert.equal(r.ram[r.z(0x48)], 0, 'le deuxième bloc, inactif');
   await m.ecrireCoequipiers([{ actif: true, carte: 7, x: 6 }, { actif: false }]);
   assert.equal(r.dv.getUint32(r.z(0x30 + 16), true), 2, 'seq augmente à chaque écriture');
+  await m.ecrireCoequipiers([{ actif: false }, { actif: false }, { actif: true, carte: 9, x: 4, z: 8 }]);
+  assert.equal(r.ram[r.z(0x360)], 1, 'le troisième coéquipier (partie à quatre) est en 0x360 (contrat v2)');
+  assert.equal(r.dv.getUint16(r.z(0x360 + 4), true), 9);
+  assert.equal(r.dv.getUint16(r.z(0x360 + 6), true), 4);
+  assert.equal(r.dv.getUint32(r.z(0x360 + 16), true), 3, 'seq du troisième bloc : il augmente à chaque écriture, même vide');
+  assert.equal(r.ram[r.z(0x78)], 0, 'rien d’écrit entre les blocs 2 et 3 (appel)');
   await m.ecrireBadgesEquipe({ johto: 4, kanto: 1, ligue: 1 });
   assert.deepEqual([...r.ram.slice(r.z(0x60), r.z(0x60) + 4)], [4, 1, 1, 0]);
 });
@@ -899,4 +906,24 @@ test('mémoire réelle : l’émulateur vit dans un iframe (autre royaume) : ses
   const m = Rom.creerMemoireRom({ ...r.emu, read: autre });
   assert.equal(m.lireEquipe().length, 1);
   assert.equal(typeof m.lireEquipe()[0].espece, 'number');
+});
+
+test('parties de 2 et de 4 joueurs : coéquipiers, minimums des portes, badges communs', async () => {
+  for (const slots of [['p1', 'p2'], ['p1', 'p2', 'p3', 'p4']]) {
+    const noms = { p1: 'Sam', p2: 'Tim', p3: 'Lou', p4: 'Noa' };
+    const players = Object.fromEntries(slots.map((s) => [s, { name: noms[s] }]));
+    const x = tripleHub({ manifest: { ...MANIFEST, players, slots } });
+    const n = { p1: 0b11, p2: 0b111, p3: 0b1, p4: 0b1111 };
+    for (const s of slots) x.mems[s].badges = { johto: n[s], kanto: 0, ligue: 0 };
+    await x.tick();
+    await x.tick();
+    const p1 = x.mems.p1;
+    assert.equal(p1.coequipiers.length, 3);
+    assert.deepEqual(p1.coequipiers.map((c) => c.actif), [0, 1, 2].map((i) => i < slots.length - 1), `${slots.length} joueurs`);
+    const attendu = slots.length === 2 ? 3 : 1; // à deux : p2 seul ; à quatre : le plus petit de p2, p3, p4
+    assert.deepEqual(p1.minima, { johto: attendu, kanto: 0, ligue: 0 });
+    assert.equal(x.hubs.p1.communs(), slots.length === 2 ? 2 : 1);
+    const sprites = slots.map((s) => x.mems.p1.coequipiers.find((c) => c.slot === s)?.sprite).filter(Boolean);
+    assert.equal(new Set(sprites).size, sprites.length, 'un sprite différent par joueur');
+  }
 });
