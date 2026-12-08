@@ -78,6 +78,7 @@ export function cimetiereWhyText(why, box) {
     dernier: t('ens.cim.err.last', 'It is your last Pokémon – it stays in your team.'),
     pasdepause: t('ens.cim.err.pause', 'This player can’t move Pokémon without risk while the game runs – use “Move to the graveyard” from the file instead.'),
     absent: t('ens.cim.err.gone', 'It isn’t in your team any more.'),
+    inactif: t('ens.why.off', 'Ensemble mode is off in this game.'),
   }[why] || t('ens.cim.err.other', 'The move to the PC failed – nothing was changed.');
 }
 const noms = (liste) => liste.map((m) => speciesName(m.espece)).join(', ');

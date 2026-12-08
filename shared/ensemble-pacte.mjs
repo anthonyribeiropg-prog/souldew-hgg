@@ -158,8 +158,8 @@ export class PacteDesk {
         res = null;
       }
       ok = !!res?.ok;
-      // (mon jeu n'est pas libre – combat, menu … : j'essaie encore tant que le temps n'est pas écoulé)
-      if (!ok && res?.erreur === 'unsafe' && this.now() < p.until && OUVERT(p) && this.courant === p) {
+      // (mon jeu n'est pas libre – combat, menu … – ou le jeu relit mon équipe à cet instant : j'essaie encore tant que le temps n'est pas écoulé)
+      if (!ok && (res?.erreur === 'unsafe' || res?.erreur === 'illisible') && this.now() < p.until && OUVERT(p) && this.courant === p) {
         setTimeout(() => this._relever(), 1000);
         return;
       }
