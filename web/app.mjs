@@ -1008,7 +1008,8 @@ function App() {
     linkRef.current = link;
     attachRps(link, { doc, manifest }); // rock-paper-scissors between the players (lib/worldrps.mjs)
     attachTogether(link, { doc, manifest }); // battles, gifts, catches and deaths, "come to me" (lib/together.mjs)
-    attachEnsemble(link, { doc, manifest }); // Ensemble mode: positions, badges, call a friend, pact (lib/ensemble.mjs)
+    const ensHub = attachEnsemble(link, { doc, manifest }); // Ensemble mode: positions, badges, call a friend, pact (lib/ensemble.mjs)
+    if (pref.get('sl-e2e', false)) window.__ens = ensHub; // (scripts/ens-drive.mjs)
     linkPlayRef.current?.stop();
     // a link session: the play view shows the local seat (target.link); its end closes it
     // this player's game of this run, running in the fast player right now (a link session starts from it – seamless)

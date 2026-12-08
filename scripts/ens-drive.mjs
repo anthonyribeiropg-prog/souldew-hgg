@@ -94,7 +94,7 @@ async function main() {
   win.webContents.on('console-message', (e) => logs.push(`${e.level}: ${String(e.message).slice(0, 400)}`));
   await win.loadURL(`${base}/#/soullink?run=${runId}`);
   const ev = (js) => win.webContents.executeJavaScript(js, true);
-  await ev(`localStorage.setItem(${JSON.stringify(`sl-me-${runId}`)}, ${JSON.stringify(JSON.stringify(slot))}); true`);
+  await ev(`localStorage.setItem('sl-e2e', 'true'); localStorage.setItem(${JSON.stringify(`sl-me-${runId}`)}, ${JSON.stringify(JSON.stringify(slot))}); true`);
   await win.loadURL(`${base}/#/play?run=${runId}`);
   await ev('location.reload(); true');
   const FRAME = 'document.querySelector(\'iframe[src^="/playernative.html"]\')';
