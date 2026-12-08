@@ -84,7 +84,7 @@ import { raidFor } from '../lib/raid.mjs';
 import { RaidDock, useRaidShown } from './raid.mjs';
 import { useTogether, makeBag, gameWhy, giftsAllowed } from '../lib/together.mjs';
 import { GiftDialog, WatchModal, BattleStrip, PingButton, giftWhyText } from './together.mjs';
-import { AppelAmiButton, PacteButton } from './ensemble.mjs';
+import { AppelAmiButton, PacteButton, CimetiereButton } from './ensemble.mjs';
 import { useEnsemble } from '../lib/ensemble.mjs';
 import { creerMemoireRom } from '../lib/ensemble-rom.mjs';
 /**
@@ -2395,7 +2395,7 @@ ${!target.link && html`          ${btn(paused ? 'resume' : 'pause', t('keys.paus
       extra=${html`${worldShow && html`<${WorldToggle} on=${worldOn} onChange=${setWorldOn} live=${worldNear} why=${worldWhyNow ? worldWhyText(worldWhyNow, worldWhySlots(worldWhyNow, worldPartners).map((s) => names?.[s]?.name || s.toUpperCase())) : ''}
           note=${worldPage?.why === 'checking' ? t('world.checking', 'checking where you stand …') : ''} follow=${followOn} onFollow=${worldOwnFollow && worldPage?.ok && worldPage.why !== 'unsafe' ? setFollowOn : null} />`}
         ${ownGame && html`<${PingButton} />`}
-        ${ownGame && html`<${AppelAmiButton} /><${PacteButton} />`}`} />
+        ${ownGame && html`<${AppelAmiButton} /><${PacteButton} /><${CimetiereButton} />`}`} />
     ${liveState.status === 'unsupported' && html`<span class="small muted">${isRun
       ? t('play.liveUnsupportedRun', 'This ROM isn’t in the memory table (other language or a hack with a changed layout). The run still works – enter catches by hand.')
       : t('play.liveNoneSolo', 'Live tracking reads Pokémon games – this one plays without it.')}</span>`}

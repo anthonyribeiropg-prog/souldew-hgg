@@ -864,7 +864,7 @@ test('mémoire réelle : l’équipe de l’ami (hors contrat) – réserver, re
   assert.deepEqual(await m.restituerPokemon(PK_AMI), { ok: true }, 'rejoué : pas de doublon');
   assert.equal(m.lireEquipe().length, 3);
   // relever : PV pleins, altération ôtée
-  assert.deepEqual(await m.ranimer(PK.lirePk(KO).cle), { ok: true });
+  assert.deepEqual(await m.ranimer(PK.lirePk(KO).cle), { ok: true, revenu: true });
   const l = m.lireEquipe().find((x) => x.espece === 25);
   assert.deepEqual([l.pv, l.ko], [60, false]);
   assert.equal(PK.lirePk(m.lireEquipe().find((x) => x.espece === 25).pk).statut, 0);
@@ -873,7 +873,10 @@ test('mémoire réelle : l’équipe de l’ami (hors contrat) – réserver, re
   mets([PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE, PK_AUTRE]);
   assert.equal((await m.restituerPokemon(PK_AMI)).erreur, 'pleine');
   // une structure qui bouge (somme de contrôle fausse) : on ne touche à rien
+  assert.equal(m.lireEquipe().length, 6);
   r.ram[base - 0x02000000 + Rom.EQUIPE.premier + 100] ^= 0xff;
+  assert.equal(m.lireEquipe().length, 6, 'une lecture ratée rend la dernière lecture juste, si elle est toute fraîche (le jeu relit l’équipe à chaque image)');
+  m.derniere = null;
   assert.deepEqual(m.lireEquipe(), []);
 });
 
@@ -927,3 +930,353 @@ test('parties de 2 et de 4 joueurs : coéquipiers, minimums des portes, badges c
     assert.equal(new Set(sprites).size, sprites.length, 'un sprite différent par joueur');
   }
 });
+
+// ---- le cimetière en direct : les morts du Soul Link vont au PC, sans fermer le jeu --------------------------------------
+
+const { encryptPK4: chiffrerPk } = await import('../shared/gen4save.mjs');
+const CASE_VIDE = chiffrerPk(new Uint8Array(136));
+
+/**
+ * Une RAM de jeu avec l'équipe, le PC (30 boîtes vides) et, si `fenetre`, le défaut mesuré dans DeSmuME : le jeu relit chaque
+ * Pokémon de l'équipe à chaque image, donc une image sur deux le Pokémon n°1 se lit « à moitié chiffré » (somme de contrôle
+ * fausse), et ce qu'on écrit pendant ce temps-là l'abîme pour de bon. `step` avance d'une image (l'émulateur reste arrêté ensuite).
+ */
+function ramPc({ fenetre = false, equipe = [], sure = true } = {}) {
+  const r = ramFactice();
+  const base = 0x02300000;
+  const off = base - 0x02000000;
+  r.dv.setUint32(Rom.EQUIPE.pointeur - 0x02000000, base, true);
+  r.base = base;
+  r.u32(0x08, 1); // libre
+  for (let b = 0; b < Rom.PC.boites; b++) for (let c = 0; c < Rom.PC.cases; c++) r.ram.set(CASE_VIDE, off + Rom.PC.debut + b * Rom.PC.tailleBoite + c * Rom.PC.pk);
+  const mets = (pks, extras = null) => {
+    r.dv.setUint32(off + Rom.EQUIPE.nombre, pks.length, true);
+    r.ram.fill(0, off + Rom.EQUIPE.premier, off + Rom.EQUIPE.premier + 6 * 236);
+    pks.forEach((pk, i) => r.ram.set(pk, off + Rom.EQUIPE.premier + i * 236));
+    r.ram.fill(0, off + Rom.EQUIPE.aprijus, off + Rom.EQUIPE.aprijus + 30);
+    pks.forEach((_, i) => r.ram.set(extras?.[i] || [i + 1, i + 1, i + 1, i + 1, i + 1], off + Rom.EQUIPE.aprijus + 5 * i));
+  };
+  mets(equipe);
+  const j = { image: 0, ecritures: [], abimes: 0, enFenetre: () => fenetre && j.image % 2 === 1, pasDePause: false };
+  const lisBrut = r.emu.read;
+  r.emu.read = (a, n) => {
+    const b = lisBrut(a, n);
+    // (le Pokémon n°1 de l'équipe vu à moitié chiffré : on le montre abîmé dans la fenêtre)
+    const debut = base + Rom.EQUIPE.premier + 236;
+    if (j.enFenetre() && a < debut + 236 && a + n > debut) for (let i = Math.max(a, debut + 100); i < Math.min(a + n, debut + 110); i++) b[i - a] ^= 0x5a;
+    return b;
+  };
+  r.emu.writeChecked = async (a, bytes) => {
+    j.ecritures.push({ a, n: bytes.length, enFenetre: j.enFenetre() });
+    r.ram.set(bytes, a - 0x02000000);
+    const debut = base + Rom.EQUIPE.premier + 236;
+    if (j.enFenetre() && a < debut + 236 && a + bytes.length > debut) { for (let i = 120; i < 130; i++) r.ram[debut - 0x02000000 + i] ^= 0x5a; j.abimes++; } // (la boucle du jeu rechiffre ce qu'on vient d'écrire)
+    return true;
+  };
+  r.emu.fresh = async () => true;
+  if (sure) {
+    r.emu.step = async (n) => { j.image += n; j.enPause = true; return j.image; };
+    r.emu.resume = () => { j.enPause = false; };
+    r.emu.paused = () => !!j.enPause;
+  }
+  Object.assign(r, { mets, jeu: j, off, equipeEnRam: () => { const n = r.dv.getUint32(off + Rom.EQUIPE.nombre, true); return Array.from({ length: n }, (_, i) => r.ram.slice(off + Rom.EQUIPE.premier + i * 236, off + Rom.EQUIPE.premier + (i + 1) * 236)); },
+    aprijus: (i) => [...r.ram.slice(off + Rom.EQUIPE.aprijus + 5 * i, off + Rom.EQUIPE.aprijus + 5 * i + 5)],
+    caseEnRam: (b, c) => r.ram.slice(off + Rom.PC.debut + b * Rom.PC.tailleBoite + c * Rom.PC.pk, off + Rom.PC.debut + b * Rom.PC.tailleBoite + (c + 1) * Rom.PC.pk),
+    drapeaux: () => r.dv.getUint32(off + Rom.PC.debut + Rom.PC.drapeaux, true), photo: () => r.ram.slice(),
+    pose: (b, c, pk) => r.ram.set(pk.slice(0, 136), off + Rom.PC.debut + b * Rom.PC.tailleBoite + c * Rom.PC.pk) });
+  return r;
+}
+const MONS = [1, 2, 3, 4, 5, 6].map((i) => mkPk({ pid: 0x40000000 + i * 0x1111, tid: 100 + i, sid: 7, espece: 10 + i, niveau: 5 + i, pv: 20 + i, pvMax: 30 + i }));
+const CLES = MONS.map((m) => PK.clePk(m));
+
+test('cimetière (mémoire réelle) : range dans la boîte 18, garde l’ordre, les Aprijus suivent, le drapeau de boîte est levé', async () => {
+  const r = ramPc({ equipe: MONS.slice(0, 4) });
+  const m = Rom.creerMemoireRom(r.emu);
+  assert.equal(m.ecritureSure(), true);
+  const res = await m.rangerAuPc([CLES[1], CLES[3]]);
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ranges.map((x) => [x.cle, x.boite, x.case, x.espece]), [[CLES[1], 17, 0, 12], [CLES[3], 17, 1, 14]]);
+  assert.deepEqual(res.ranges[0].pk, MONS[1], 'la copie d’origine de 236 octets est rendue (le PC n’en garde que 136)');
+  assert.deepEqual(r.equipeEnRam().map((p) => PK.clePk(p)), [CLES[0], CLES[2]], 'l’équipe garde son ordre');
+  assert.deepEqual(r.aprijus(0), [1, 1, 1, 1, 1]);
+  assert.deepEqual(r.aprijus(1), [3, 3, 3, 3, 3], 'les modificateurs d’Aprijus suivent leur Pokémon');
+  assert.deepEqual(r.aprijus(2), [0, 0, 0, 0, 0], 'et les places libérées sont remises à zéro');
+  assert.deepEqual([...r.caseEnRam(17, 0)], [...MONS[1].slice(0, 136)].map((v, i) => (i === 4 || i === 5 ? 0 : v)), 'la structure de boîte = les 136 premiers octets');
+  assert.equal(r.drapeaux(), 1 << 17, 'le jeu n’écrit que les boîtes marquées modifiées en sauvegardant');
+  assert.equal(m.trouverAuPc(CLES[1]).boite, 17);
+  assert.equal(m.trouverAuPc(CLES[0]), null);
+  // le suivant va à la case suivante, puis aux boîtes d'avant quand la 18e est pleine
+  for (let c = 2; c < 30; c++) r.pose(17, c, MONS[5]);
+  const encore = await m.rangerAuPc([CLES[0]]);
+  assert.deepEqual([encore.ok, encore.ranges?.[0].boite, encore.ranges?.[0].case], [true, 16, 0], 'boîte pleine : la boîte libre précédente, comme moveToGraveyard');
+  assert.equal(r.drapeaux(), (1 << 17) | (1 << 16));
+});
+
+test('cimetière : jamais le dernier Pokémon de l’équipe ; hors état libre, boîtes pleines : rien n’est modifié', async () => {
+  const r = ramPc({ equipe: MONS.slice(0, 3) });
+  const m = Rom.creerMemoireRom(r.emu);
+  const avant = r.photo();
+  // toute l'équipe est « morte » : le premier reste
+  const res = await m.rangerAuPc(CLES.slice(0, 3));
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.gardes, [CLES[0]]);
+  assert.deepEqual(r.equipeEnRam().map((p) => PK.clePk(p)), [CLES[0]]);
+  // un seul Pokémon, mort : il reste
+  const seul = await m.rangerAuPc([CLES[0]]);
+  assert.deepEqual([seul.ok, seul.erreur, seul.gardes], [false, 'dernier', [CLES[0]]]);
+  assert.equal(r.equipeEnRam().length, 1);
+  // pas libre sur la carte : combat, menu, script, hors carte
+  for (const etat of [0, 2, 3, 4, 5]) {
+    r.u32(0x08, etat);
+    const p = r.photo();
+    const x = await m.rangerAuPc([CLES[0]]);
+    assert.equal(x.erreur, 'unsafe', `état ${etat}`);
+    assert.deepEqual(r.photo(), p, 'rien d’écrit');
+  }
+  r.u32(0x08, 1);
+  // boîtes 1 à 18 pleines : un message, rien n'est modifié
+  const r2 = ramPc({ equipe: MONS.slice(0, 3) });
+  for (let b = 0; b <= 17; b++) for (let c = 0; c < 30; c++) r2.pose(b, c, MONS[5]);
+  const m2 = Rom.creerMemoireRom(r2.emu);
+  const p2 = r2.photo();
+  const pleine = await m2.rangerAuPc([CLES[1]]);
+  assert.deepEqual([pleine.ok, pleine.erreur], [false, 'pleine']);
+  assert.deepEqual(r2.photo(), p2);
+  // une clé qui n'est pas dans l'équipe
+  assert.equal((await m2.rangerAuPc(['00000000-0-0'])).erreur, 'absent');
+  assert.ok(avant);
+});
+
+test('cimetière : une écriture qui ne prend pas est annulée, le jeu n’est jamais laissé à moitié rangé', async () => {
+  for (const cible of ['equipe', 'pc']) {
+    const r = ramPc({ equipe: MONS.slice(0, 4) });
+    const m = Rom.creerMemoireRom(r.emu);
+    const avant = r.photo();
+    const ecrire = r.emu.writeChecked;
+    // (le jeu « perd » l'écriture : ok rendu, RAM inchangée – un jeu qui déplace sa sauvegarde)
+    r.emu.writeChecked = async (a, b) => {
+      const dansEquipe = a >= r.base + Rom.EQUIPE.nombre && a < r.base + Rom.EQUIPE.aprijus + 30;
+      const dansPc = a >= r.base + Rom.PC.debut && a < r.base + Rom.PC.debut + Rom.PC.drapeaux + 4;
+      if ((cible === 'equipe' && dansEquipe) || (cible === 'pc' && dansPc && b.length === 136)) return true;
+      return ecrire(a, b);
+    };
+    const res = await m.rangerAuPc([CLES[1]]);
+    assert.deepEqual([res.ok, res.erreur], [false, 'ecriture'], cible);
+    r.emu.writeChecked = ecrire;
+    assert.deepEqual(r.photo(), avant, `${cible} : tout est remis comme avant (jamais le Pokémon dans l’équipe ET au PC)`);
+  }
+});
+
+test('cimetière : l’équipe est relue par le jeu à chaque image – on n’écrit que sur une image où elle se lit juste, jeu arrêté', async () => {
+  // sans le pas à pas (l'ancienne manière) : écrire dans la fenêtre abîme un Pokémon
+  const naif = ramPc({ fenetre: true, equipe: MONS.slice(0, 4) });
+  naif.emu.step = undefined;
+  const mn = Rom.creerMemoireRom(naif.emu);
+  assert.equal(mn.ecritureSure(), false);
+  assert.equal((await mn.rangerAuPc([CLES[1]])).erreur, 'pasdepause', 'sans pas à pas, le PC n’est jamais touché');
+  assert.equal((await mn.sortirDuPc(CLES[1], { copie: MONS[1] })).erreur, 'pasdepause');
+  for (let depart = 0; depart < 2; depart++) {
+    const r = ramPc({ fenetre: true, equipe: MONS.slice(0, 5) });
+    r.jeu.image = depart; // une fois en fenêtre, une fois hors fenêtre au départ
+    const m = Rom.creerMemoireRom(r.emu);
+    const res = await m.rangerAuPc([CLES[0], CLES[2]]);
+    assert.equal(res.ok, true, `départ ${depart}`);
+    assert.equal(r.jeu.abimes, 0, 'aucune écriture dans la fenêtre : aucun Pokémon abîmé');
+    assert.ok(r.jeu.ecritures.every((e) => !e.enFenetre), 'toutes les écritures sont sur une image où l’équipe se lit juste');
+    assert.equal(r.jeu.enPause, false, 'le jeu est relancé à la fin');
+    assert.ok(r.equipeEnRam().every((p) => PK.pkValide(p)));
+    r.jeu.image = 0; // (hors fenêtre pour relire)
+    assert.deepEqual(r.equipeEnRam().map((p) => PK.clePk(p)), [CLES[1], CLES[3], CLES[4]]);
+    // le jeu que le joueur avait arrêté lui-même reste arrêté
+    const r2 = ramPc({ fenetre: true, equipe: MONS.slice(0, 3) });
+    r2.jeu.enPause = true;
+    const m2 = Rom.creerMemoireRom(r2.emu);
+    assert.equal((await m2.rangerAuPc([CLES[1]])).ok, true);
+    assert.equal(r2.jeu.enPause, true, 'resté en pause : c’est le joueur qui l’avait voulu');
+  }
+  // l'ancien chemin (réserver / restituer) passe aussi par là
+  const r3 = ramPc({ fenetre: true, equipe: MONS.slice(0, 4) });
+  const m3 = Rom.creerMemoireRom(r3.emu);
+  const res3 = await m3.reserverPokemon(1);
+  assert.equal(res3.ok, true);
+  assert.equal(r3.jeu.abimes, 0);
+});
+
+test('cimetière : le retour du PC dans l’équipe (Pacte) – copie d’origine, soigné, case vidée, équipe pleine, pas de copie', async () => {
+  const mort = mkPk({ pid: 0x50505050, tid: 9, sid: 9, espece: 25, niveau: 14, pv: 0, pvMax: 44, statut: 3 });
+  const cle = PK.clePk(mort);
+  const r = ramPc({ equipe: [MONS[0], mort, MONS[2]] });
+  const m = Rom.creerMemoireRom(r.emu);
+  const rg = await m.rangerAuPc([cle]);
+  assert.equal(rg.ok, true);
+  assert.equal(r.equipeEnRam().length, 2);
+  // pas de copie d'origine : il reste au PC
+  assert.deepEqual(await m.sortirDuPc(cle, {}), { ok: false, erreur: 'sansCopie' });
+  assert.deepEqual(await m.ranimer(cle, {}), { ok: true, auPc: true, boite: 17 });
+  // une copie d'un AUTRE Pokémon : refusée
+  assert.equal((await m.sortirDuPc(cle, { copie: MONS[4] })).erreur, 'sansCopie');
+  const dedans = await m.ranimer(cle, { copie: rg.ranges[0].pk });
+  assert.deepEqual(dedans, { ok: true, revenu: true, dePc: true, boite: 17 });
+  const eq = r.equipeEnRam();
+  assert.deepEqual(eq.map((p) => PK.clePk(p)), [PK.clePk(MONS[0]), PK.clePk(MONS[2]), cle], 'à la fin de l’équipe');
+  const l = PK.lirePk(eq[2]);
+  assert.deepEqual([l.pv, l.pvMax, l.statut, l.niveau, l.espece], [44, 44, 0, 14, 25], 'soigné, son niveau et ses PV max de la copie');
+  assert.equal(m.trouverAuPc(cle), null, 'plus au PC');
+  assert.deepEqual([...r.caseEnRam(17, 0)], [...CASE_VIDE], 'la case est vidée comme le jeu la vide');
+  assert.deepEqual(r.aprijus(2), [0, 0, 0, 0, 0]);
+  // équipe pleine : il reste au PC
+  const r2 = ramPc({ equipe: [MONS[0], mort, ...MONS.slice(2, 6)] });
+  const m2 = Rom.creerMemoireRom(r2.emu);
+  const rg2 = await m2.rangerAuPc([cle]);
+  r2.mets([...r2.equipeEnRam(), MONS[1]], null);
+  assert.equal(r2.equipeEnRam().length, 6);
+  assert.equal((await m2.sortirDuPc(cle, { copie: rg2.ranges[0].pk })).erreur, 'pleine');
+  assert.deepEqual(await m2.ranimer(cle, { copie: rg2.ranges[0].pk }), { ok: true, auPc: true, boite: 17 });
+  assert.notEqual(m2.trouverAuPc(cle), null, 'toujours au PC');
+});
+
+// ---- le cimetière dans le concentrateur --------------------------------------------------------------------------------
+
+/** Trois joueurs ; p1 a une équipe de quatre Pokémon dont les liens sont donnés par `morts` (indices de l'équipe de p1 à tuer). */
+function mondeCimetiere({ morts = [], auto = false, equipe = MONS.slice(0, 4) } = {}) {
+  const x = tripleHub();
+  const enc = (key, species) => ({ species, nickname: '', level: 10, outcome: 'caught', key });
+  equipe.forEach((pk, i) => {
+    x.doc.set(`enc:m5-${i}:p1`, enc(PK.clePk(pk), 10 + i));
+    x.doc.set(`enc:m5-${i}:p2`, enc(`0000000${i}-1-2`, 16));
+    x.doc.set(`enc:m5-${i}:p3`, enc(`0000000${i}-1-3`, 19));
+  });
+  x.mems.p1.equipe = equipe.map(membre);
+  for (const i of morts) R.markDead(x.doc, MANIFEST, `m5-${i}`, { slot: 'p2', cause: 'test' });
+  if (auto) x.hubs.p1.setCimetiereAuto(true);
+  return x;
+}
+
+test('hub (cimetière) : par défaut on demande (un clic) ; rien n’est déplacé avant', async () => {
+  const x = mondeCimetiere({ morts: [1, 3] });
+  const h = x.hubs.p1;
+  await x.tick();
+  await x.tick();
+  const c = h.cimetiere();
+  assert.deepEqual(c.morts.map((m) => m.cle), [PK.clePk(MONS[1]), PK.clePk(MONS[3])], 'les liens morts, dans l’ordre de l’équipe');
+  assert.equal(c.auto, false);
+  assert.equal(x.mems.p1.rangements.length, 0, 'sans clic, rien n’est rangé');
+  assert.equal(x.mems.p2.rangements.length + x.mems.p3.rangements.length, 0, 'et chez les autres non plus : seulement MES Pokémon');
+  h.plusTard();
+  assert.equal(h.cimetiere().reporte, true);
+  await x.tick();
+  assert.equal(x.mems.p1.rangements.length, 0);
+  // le clic
+  await h.ranger();
+  assert.deepEqual(x.mems.p1.rangements, [[PK.clePk(MONS[1]), PK.clePk(MONS[3])]]);
+  assert.deepEqual(x.mems.p1.equipe.map((m) => m.cle), [PK.clePk(MONS[0]), PK.clePk(MONS[2])]);
+  const d = h.cimetiere();
+  assert.equal(d.dernier.boite, 18, 'la boîte 18 (affichée à partir de 1)');
+  assert.equal(d.dernier.ranges.length, 2);
+  assert.equal(d.morts.length, 0);
+  assert.ok(x.doc.get(`ens:pc:${PK.clePk(MONS[1])}`)?.pk, 'la copie d’origine est gardée dans la partie : le Pacte en a besoin');
+  assert.equal((await h.ranger()), null, 'plus rien à ranger');
+});
+
+test('hub (cimetière) : en automatique, rangé au premier moment sûr – jamais en combat, menu ou script, ni pendant un pacte', async () => {
+  const x = mondeCimetiere({ morts: [2], auto: true });
+  const h = x.hubs.p1;
+  for (const etat of [4, 5]) { x.mems.p1.combat = etat === 5 ? 2 : 1; await x.tick(); assert.equal(x.mems.p1.rangements.length, 0, `en combat ${etat}`); }
+  x.mems.p1.combat = 0;
+  x.mems.p1.sur = false; // menu, script
+  await x.tick();
+  assert.equal(x.mems.p1.rangements.length, 0, 'ni dans un menu ni dans un script');
+  x.mems.p1.sur = true;
+  await x.tick();
+  assert.deepEqual(x.mems.p1.rangements, [[PK.clePk(MONS[2])]]);
+  assert.equal(h.cimetiere().morts.length, 0);
+  assert.equal(x.doc.get('ens:auto:p1'), true, 'le réglage est gardé par joueur, dans la partie');
+  assert.equal(x.hubs.p2.cimetiereAuto(), false, 'et ne vaut pas pour les autres joueurs');
+  // un autre meurt pendant un pacte en cours : on attend la fin
+  R.markDead(x.doc, MANIFEST, 'm5-0', { slot: 'p3', cause: 'test' });
+  h.pacte.courant = { id: 'x', phase: 'vote', end: null, votes: {}, readys: {} };
+  await x.tick();
+  assert.equal(x.mems.p1.rangements.length, 1, 'pas pendant un pacte');
+  h.pacte.courant = null;
+  await x.tick(ENS.cimetiere.retardMs + 100); // (le délai entre deux essais)
+  assert.equal(x.mems.p1.rangements.length, 2);
+  // le mode désactivé : rien
+  const y = mondeCimetiere({ morts: [1], auto: true });
+  y.hubs.p1.setActif(false);
+  await y.tick();
+  assert.equal(y.mems.p1.rangements.length, 0);
+});
+
+test('hub (cimetière) : le dernier Pokémon reste ; boîtes pleines = un message sans insister ; une écriture ratée est réessayée', async () => {
+  // toute l'équipe est morte
+  const x = mondeCimetiere({ morts: [0, 1, 2, 3], auto: true });
+  await x.tick();
+  assert.deepEqual(x.mems.p1.equipe.map((m) => m.cle), [PK.clePk(MONS[0])]);
+  assert.deepEqual(x.hubs.p1.cimetiere().dernier.gardes, [PK.clePk(MONS[0])]);
+  const n = x.mems.p1.rangements.length;
+  for (let i = 0; i < 6; i++) await x.tick(1500);
+  assert.equal(x.mems.p1.rangements.length, n, 'le dernier Pokémon mort : on n’insiste pas');
+  assert.equal(x.hubs.p1.cimetiere().erreur, 'dernier');
+  // boîtes pleines
+  const y = mondeCimetiere({ morts: [1], auto: true });
+  y.mems.p1.pcLibres = 0;
+  await y.tick();
+  assert.equal(y.hubs.p1.cimetiere().erreur, 'pleine');
+  assert.equal(y.mems.p1.equipe.length, 4, 'rien n’est modifié');
+  const essais = y.mems.p1.rangements.length;
+  for (let i = 0; i < 6; i++) await y.tick(1500);
+  assert.equal(y.mems.p1.rangements.length, essais);
+  y.mems.p1.pcLibres = 5; // de la place au PC : le clic réessaie
+  await y.hubs.p1.ranger();
+  assert.equal(y.mems.p1.rangements.length, 1);
+  assert.equal(y.hubs.p1.cimetiere().erreur, null);
+  // une écriture qui échoue : réessayée plus tard
+  const z = mondeCimetiere({ morts: [1], auto: true });
+  z.mems.p1.echecs.add('ranger');
+  await z.tick();
+  assert.equal(z.hubs.p1.cimetiere().erreur, 'ecriture');
+  z.mems.p1.echecs.delete('ranger');
+  await z.tick(5000);
+  assert.equal(z.mems.p1.rangements.length, 1, 'réessayé après le délai');
+  // un lecteur sans pas à pas : un message, jamais d'écriture
+  const w = mondeCimetiere({ morts: [1], auto: true });
+  w.mems.p1.sure = false;
+  await w.tick();
+  assert.equal(w.hubs.p1.cimetiere().erreur, 'pasdepause');
+  assert.equal(w.mems.p1.equipe.length, 4);
+});
+
+test('hub (cimetière) : le Pacte ramène le Pokémon du PC directement dans l’équipe – sinon il y reste – et il n’y est pas remis', async () => {
+  const x = mondeCimetiere({ morts: [1], auto: true });
+  const h = x.hubs.p1;
+  await x.tick();
+  const cle = PK.clePk(MONS[1]);
+  assert.equal(x.mems.p1.pc.length, 1);
+  // le Pacte du hub : chaque joueur relève son Pokémon (ici p1 : celui du PC)
+  const r = await h.pacte.mem.ranimer(cle);
+  assert.deepEqual([r.ok, r.revenu, r.dePc], [true, true, true]);
+  assert.equal(x.mems.p1.pc.length, 0, 'sorti du PC');
+  assert.deepEqual(x.mems.p1.revenus, [cle]);
+  assert.equal(x.mems.p1.equipe.at(-1).cle, cle, 'dans l’équipe');
+  assert.equal(x.doc.get(`ens:pc:${cle}`), undefined, 'sa copie n’a plus d’objet');
+  assert.equal(h.cimetiere().retour.revenu, true);
+  // le lien est encore mort un moment (le document se met à jour) : le cimetière ne le remet pas au PC
+  await x.tick(); await x.tick();
+  assert.equal(x.mems.p1.pc.length, 0, 'protégé : pas remis au PC');
+  assert.equal(x.mems.p1.rangements.length, 1);
+  // plus tard, un pacte raté (le lien reste mort) : après la protection, il retourne au PC
+  await x.tick(ENS.cimetiere.protegeMs + 1000);
+  await x.tick();
+  assert.equal(x.mems.p1.rangements.length, 2);
+  assert.equal(x.mems.p1.pc.length, 1);
+  // équipe pleine : il reste au PC (et le pacte n'échoue pas pour autant)
+  const y = mondeCimetiere({ morts: [1], auto: true, equipe: MONS.slice(0, 5) });
+  await y.tick();
+  y.mems.p1.equipe.push(membre(MONS[5]), membre(MKPK(77)));
+  y.mems.p1.equipe.length = 6;
+  const r2 = await y.hubs.p1.pacte.mem.ranimer(PK.clePk(MONS[1]));
+  assert.deepEqual([r2.ok, r2.auPc, r2.boite], [true, true, 17]);
+  assert.equal(y.hubs.p1.cimetiere().retour.revenu, false);
+  assert.equal(y.mems.p1.pc.length, 1);
+});
+const MKPK = (i) => mkPk({ pid: 0x60000000 + i, tid: 1, sid: 1, espece: 20 });

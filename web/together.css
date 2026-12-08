@@ -87,4 +87,5 @@
 .ens-votes { gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .ens-vote.ok { background: color-mix(in srgb, var(--ok-ink) 14%, transparent); }
 .ens-vote.bad { background: color-mix(in srgb, var(--bad-ink) 14%, transparent); }
-.ens-appel, .ens-pacte-btn { align-self: flex-start; }
+.ens-appel, .ens-pacte-btn, .ens-cim-btn { align-self: flex-start; }
+.tg-check { display: flex; align-items: center; gap: 6px; margin-top: 4px; }

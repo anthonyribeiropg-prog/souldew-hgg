@@ -68,13 +68,29 @@ export function pacteWhyText(why) {
   }[why] || t('ens.pw.other', 'The pact failed – nothing changed.');
 }
 
+/** Pourquoi le rangement au PC n'a pas eu lieu, en mots (`box` : la boîte). */
+export function cimetiereWhyText(why, box) {
+  return {
+    pleine: t('ens.cim.err.full', 'The PC boxes 1 to {box} are full – make room, then try again.', { box }),
+    ecriture: t('ens.cim.err.write', 'The game didn’t take the change – nothing was moved.'),
+    illisible: t('ens.cim.err.read', 'Your team can’t be read right now – it will try again.'),
+    unsafe: t('ens.cim.err.safe', 'Not now – close menus and texts first.'),
+    dernier: t('ens.cim.err.last', 'It is your last Pokémon – it stays in your team.'),
+    pasdepause: t('ens.cim.err.pause', 'This player can’t move Pokémon without risk while the game runs – use “Move to the graveyard” from the file instead.'),
+    absent: t('ens.cim.err.gone', 'It isn’t in your team any more.'),
+  }[why] || t('ens.cim.err.other', 'The move to the PC failed – nothing was changed.');
+}
+const noms = (liste) => liste.map((m) => speciesName(m.espece)).join(', ');
+
 // ---- les cartes ----------------------------------------------------------------------------------------------------------
 
 /** L'Appel à un ami et le Pacte, en bas de l'application (à monter une fois, à côté de TogetherCards). */
 export function EnsembleCards() {
   const { link, doc, manifest, me } = useApp();
   const h = useEnsemble(link);
-  const ouvert = !!h && h.actif() && (!!h.appel.sortant || !!h.appel.entrant || h.appel.prets.size > 0 || !!h.pacte.courant);
+  const cim = !!h && h.actif() ? h.cimetiere() : null;
+  const cimVisible = !!cim && (cim.occupe || !!cim.dernier || !!cim.retour || !!cim.erreur || cim.attend || (cim.morts.length > 0 && !cim.auto && !cim.reporte));
+  const ouvert = !!h && h.actif() && (!!h.appel.sortant || !!h.appel.entrant || h.appel.prets.size > 0 || !!h.pacte.courant || cimVisible);
   useSeconde(ouvert);
   if (!h || !doc || !manifest || !ouvert) return null;
   const { sortant, entrant } = h.appel;
@@ -82,6 +98,7 @@ export function EnsembleCards() {
   const p = h.pacte.courant;
   return html`<div class="tg-cards ens-cards" role="region" aria-label=${t('ens.cards', 'Ensemble')}>
     ${p && html`<${PacteCard} h=${h} p=${p} me=${me} doc=${doc} manifest=${manifest} />`}
+    ${cimVisible && html`<${CimetiereCard} h=${h} cim=${cim} />`}
     ${entrant && html`<${OffreCard} h=${h} e=${entrant} doc=${doc} manifest=${manifest} />`}
     ${sortant && html`<${AppelCard} g=${sortant} h=${h} doc=${doc} manifest=${manifest} />`}
     ${prets.map((x) => html`<${PretCard} key=${x.id} x=${x} doc=${doc} manifest=${manifest} />`)}
@@ -168,7 +185,73 @@ function PacteCard({ h, p, me, doc, manifest }) {
   </section>`;
 }
 
+/**
+ * Le cimetière : mes Pokémon morts (au sens du Soul Link) vont au PC, boîte 18. Une notification et un clic, ou tout seul si
+ * le réglage « automatique » est coché (gardé par joueur dans le document de la partie).
+ */
+function CimetiereCard({ h, cim }) {
+  const n = cim.morts.length;
+  const reste = !!cim.dernier?.gardes?.length;
+  let ligne;
+  let ton = '';
+  if (cim.occupe) ligne = t('ens.cim.busy', 'Moving them to the PC …');
+  else if (cim.erreur && n) { ligne = cimetiereWhyText(cim.erreur, cim.boite); ton = cim.erreur === 'dernier' ? '' : 'bad'; }
+  else if (cim.dernier) {
+    const l = cim.dernier.ranges;
+    ligne = l.length === 1 ? t('ens.cim.done1', '{names} is now in box {box} of the PC.', { names: noms(l), box: cim.dernier.boite }) : t('ens.cim.doneN', '{names} are now in box {box} of the PC.', { names: noms(l), box: cim.dernier.boite });
+    ton = 'ok';
+  } else if (cim.retour) {
+    ligne = cim.retour.revenu ? t('ens.cim.back', '{mon} is back in your team.', { mon: cim.retour.espece ? speciesName(cim.retour.espece) : '…' }) : t('ens.cim.stays', '{mon} stays in box {box} of the PC – take it back there.', { mon: cim.retour.espece ? speciesName(cim.retour.espece) : '…', box: cim.retour.boite || cim.boite });
+    ton = 'ok';
+  } else if (cim.attend) ligne = t('ens.cim.wait', 'It will move as soon as your game is free on the map.');
+  else ligne = n === 1 ? t('ens.cim.one', '{names} is dead – box {box} of the PC.', { names: noms(cim.morts), box: cim.boite }) : t('ens.cim.many', '{n} dead Pokémon – box {box} of the PC.', { n, box: cim.boite });
+  const demande = n > 0 && !cim.occupe && !cim.dernier && !cim.retour && !cim.attend;
+  return html`<section class=${`tg-card ens-cim ${ton}`} aria-live="polite">
+    <h4><${Icon} name="grave" size=${14} /><span class="grow">${t('ens.cim.title', 'Graveyard')}</span></h4>
+    <div class="tg-say">${ligne}</div>
+    ${demande && html`<div class="row tg-actions">
+      <button class="btn small ghost" onClick=${() => h.plusTard()}>${t('ens.cim.later', 'Later')}</button>
+      <button class="btn small primary" disabled=${!cim.sure && cim.erreur === 'pasdepause'} onClick=${() => h.ranger()}>${t('ens.cim.put', 'Move')}</button></div>`}
+    ${demande && html`<label class="small tg-check"><input type="checkbox" checked=${cim.auto} onChange=${(e) => h.setCimetiereAuto(e.target.checked)} /> ${t('ens.cim.auto', 'Move them automatically')}</label>`}
+    ${reste && html`<div class="small muted">${t('ens.cim.last', '{mon} stays in your team: it is your last Pokémon.', { mon: noms(cim.morts.filter((m) => cim.dernier.gardes.includes(m.cle))) })}</div>`}
+  </section>`;
+}
+
 // ---- les boutons de la vue Play ----------------------------------------------------------------------------------------
+
+/** « Cimetière » : où en sont mes Pokémon morts, et le réglage « automatique ». */
+export function CimetiereButton() {
+  const { link, doc, manifest } = useApp();
+  const h = useEnsemble(link);
+  const [ouvert, setOuvert] = useState(false);
+  useSeconde(!!h && h.actif());
+  if (!h || !doc || !manifest || !h.actif()) return null;
+  const n = h.cimetiere().morts.length;
+  return html`<button type="button" class="btn small ghost tg-ping ens-cim-btn" onClick=${() => setOuvert(true)}
+    title=${t('ens.cim.hint', 'Dead Pokémon go to the PC (box 18) without leaving the game.')}>
+    <${Icon} name="grave" size=${12} />${n ? t('ens.cim.button', 'Graveyard ({n})', { n }) : t('ens.cim.buttonNone', 'Graveyard')}</button>
+    ${ouvert && html`<${CimetiereDialog} onClose=${() => setOuvert(false)} />`}`;
+}
+
+export function CimetiereDialog({ onClose }) {
+  const { link, doc, manifest } = useApp();
+  const h = useEnsemble(link);
+  useSeconde(true);
+  if (!h || !doc || !manifest) return null;
+  const c = h.cimetiere();
+  return html`<${Modal} open=${true} onClose=${onClose} title=${t('ens.cim.dialog', 'Graveyard')}
+    footer=${html`<button class="btn ghost" onClick=${onClose}>${t('common.close', 'Close')}</button>
+      <button class="btn primary" disabled=${!c.morts.length || c.occupe} onClick=${() => h.ranger()}>${t('ens.cim.put', 'Move')}</button>`}>
+    <div class="stack">
+      <p class="small muted">${t('ens.cim.how', 'When a link dies, your Pokémon of that link go to the PC (box {box}, then the boxes before it) – you do not have to go to a Pokémon Center. It only happens while the game is free on the map, never your last Pokémon. A Pokémon brought back by a pact returns to your team if there is room.', { box: c.boite })}</p>
+      <label class="small tg-check"><input type="checkbox" checked=${c.auto} onChange=${(e) => h.setCimetiereAuto(e.target.checked)} /> ${t('ens.cim.auto', 'Move them automatically')}</label>
+      <p class="small muted">${t('ens.cim.autoHint', 'Without this, you are asked each time (one click).')}</p>
+      <div class="tg-items">${c.morts.length ? c.morts.map((m) => html`<div class="tg-item"><${Sprite} id=${m.espece} size=${28} /><span class="grow ellipsis">${speciesName(m.espece)} <span class="tiny muted">${t('common.lv', 'Lv')} ${m.niveau}</span></span></div>`)
+        : html`<p class="small muted">${t('ens.cim.none', 'No dead Pokémon in your team.')}</p>`}</div>
+      ${c.erreur && html`<p class="small warning" role="alert">${cimetiereWhyText(c.erreur, c.boite)}</p>`}
+    </div>
+  <//>`;
+}
 
 /** « Appeler un ami » : seulement en combat de dresseur et quand le délai est écoulé. */
 export function AppelAmiButton() {

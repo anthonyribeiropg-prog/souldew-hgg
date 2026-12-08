@@ -62,8 +62,27 @@ export class MemoireEnsemble {
   async reserverPokemon(_index) { return { ok: false, erreur: 'nonbranche' }; }
   /** Remet `pk` (la copie d'origine, déjà mise à jour de l'état de retour) dans mon équipe. HORS CONTRAT v1. */
   async restituerPokemon(_pk) { return { ok: false, erreur: 'nonbranche' }; }
-  /** Relève le Pokémon de clé `cle` (s'il est dans l'équipe : PV remplis, altération ôtée). HORS CONTRAT v1. */
-  async ranimer(_cle) { return { ok: false, erreur: 'nonbranche' }; }
+  /**
+   * Relève le Pokémon de clé `cle` : dans l'équipe, PV remplis et altération ôtée ; rangé au PC (cimetière), il revient dans l'équipe
+   * s'il y a de la place et que le jeu est libre (`copie` : sa copie d'origine de 236 octets), sinon il y reste. HORS CONTRAT v1.
+   * → { ok, revenu?, auPc?, boite? }
+   */
+  async ranimer(_cle, _opts) { return { ok: false, erreur: 'nonbranche' }; }
+
+  // ---- le PC : le cimetière en direct --------------------------------------------------------------------------------
+  /** Peut-on écrire dans l'équipe et le PC sans abîmer un Pokémon (le lecteur sait avancer d'une image puis s'arrêter) ? */
+  ecritureSure() { return false; }
+  /** Où est ce Pokémon dans le PC ? { boite (0 à 29), case } ou null. */
+  trouverAuPc(_cle) { return null; }
+  /**
+   * Range des Pokémon de l'équipe (clés « pid-tid-sid ») dans le PC : la boîte 18 (index 17), puis les précédentes. À l'état libre
+   * seulement ; jamais le dernier Pokémon de l'équipe ; rien n'est modifié si une écriture ne prend pas ou si les boîtes sont pleines.
+   * → { ok, ranges: [{ cle, espece, niveau, boite, case, pk }], gardes: [cle], boite } ou { ok: false, erreur: 'unsafe' | 'absent' |
+   * 'dernier' | 'pleine' | 'ecriture' | 'illisible' | 'pasdepause' }. `pk` : la copie d'origine (236 octets) pour le retour.
+   */
+  async rangerAuPc(_cles, _opts) { return { ok: false, erreur: 'nonbranche' }; }
+  /** Reprend dans l'équipe un Pokémon du PC (`copie` : sa copie d'origine) → { ok, boite, case } ou { ok: false, erreur }. */
+  async sortirDuPc(_cle, _opts) { return { ok: false, erreur: 'nonbranche' }; }
 }
 
 /**
@@ -86,7 +105,12 @@ export class MemoireFactice extends MemoireEnsemble {
     this.retour = null; // ce que lireRetourPret rend
     this.restitues = []; // pk restitués
     this.ranimes = []; // clés relevées
-    this.echecs = new Set(opts.echecs || []); // noms de méthodes qui échouent : 'deposer', 'reserver', 'restituer', 'ranimer'
+    this.echecs = new Set(opts.echecs || []); // noms de méthodes qui échouent : 'deposer', 'reserver', 'restituer', 'ranimer', 'ranger', 'sortir'
+    this.pc = opts.pc ?? []; // le PC : [{ cle, pk, boite, case }]
+    this.pcLibres = opts.pcLibres ?? 100; // cases libres dans les boîtes 18 à 1
+    this.rangements = []; // les appels de rangerAuPc qui ont abouti
+    this.revenus = []; // les clés revenues du PC dans l'équipe
+    this.sure = opts.sure ?? true; // ecritureSure()
     this.acquittements = 0;
     this.annonces = 0;
   }
@@ -121,10 +145,55 @@ export class MemoireFactice extends MemoireEnsemble {
     this.equipe.push({ pk, cle: 'restitue', espece: 0, niveau: 0, pv: 0, pvMax: 0, ko: false, oeuf: false, surnom: '' });
     return { ok: true };
   }
-  async ranimer(cle) {
+  async ranimer(cle, { copie = null } = {}) {
     if (this.echecs.has('ranimer')) return { ok: false, erreur: 'ecriture' };
+    const i = this.equipe.findIndex((m) => m.cle === cle);
+    if (i >= 0) {
+      this.ranimes.push(cle);
+      return { ok: true, revenu: true };
+    }
+    const x = this.pc.find((p) => p.cle === cle);
+    if (!x) { this.ranimes.push(cle); return { ok: true }; }
     this.ranimes.push(cle);
-    return { ok: true };
+    if (!copie || !this.sur || this.combat !== 0 || this.equipe.length >= 6) return { ok: true, auPc: true, boite: x.boite };
+    const r = await this.sortirDuPc(cle, { copie });
+    return r.ok ? { ok: true, revenu: true, dePc: true, boite: x.boite } : { ok: true, auPc: true, boite: x.boite, raison: r.erreur };
+  }
+  ecritureSure() { return !!this.sure; }
+  trouverAuPc(cle) {
+    const x = this.pc.find((p) => p.cle === cle);
+    return x ? { boite: x.boite, case: x.case } : null;
+  }
+  async rangerAuPc(cles, { boite = 17 } = {}) {
+    if (!this.sure) return { ok: false, erreur: 'pasdepause' };
+    if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
+    if (this.echecs.has('ranger')) return { ok: false, erreur: 'ecriture' };
+    let idx = this.equipe.map((m, i) => (cles.includes(m.cle) ? i : -1)).filter((i) => i >= 0);
+    if (!idx.length) return { ok: false, erreur: 'absent' };
+    const gardes = [];
+    if (idx.length >= this.equipe.length) { gardes.push(this.equipe[idx[0]].cle); idx = idx.slice(1); }
+    if (!idx.length) return { ok: false, erreur: 'dernier', gardes };
+    if (this.pcLibres < idx.length) return { ok: false, erreur: 'pleine', gardes };
+    const ranges = idx.map((i, k) => ({ cle: this.equipe[i].cle, espece: this.equipe[i].espece, niveau: this.equipe[i].niveau, boite, case: this.pc.length + k, pk: this.equipe[i].pk }));
+    this.equipe = this.equipe.filter((_, i) => !idx.includes(i));
+    for (const r of ranges) this.pc.push({ cle: r.cle, pk: r.pk, boite: r.boite, case: r.case });
+    this.pcLibres -= ranges.length;
+    this.rangements.push(ranges.map((r) => r.cle));
+    return { ok: true, ranges, gardes, boite };
+  }
+  async sortirDuPc(cle, { copie = null } = {}) {
+    if (!this.sure) return { ok: false, erreur: 'pasdepause' };
+    if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
+    if (this.echecs.has('sortir')) return { ok: false, erreur: 'ecriture' };
+    const k = this.pc.findIndex((p) => p.cle === cle);
+    if (k < 0) return { ok: false, erreur: 'absent' };
+    if (this.equipe.length >= 6) return { ok: false, erreur: 'pleine' };
+    if (!copie) return { ok: false, erreur: 'sansCopie' };
+    const [x] = this.pc.splice(k, 1);
+    this.pcLibres++;
+    this.equipe.push({ pk: copie, cle, espece: 0, niveau: 0, pv: 1, pvMax: 1, ko: false, oeuf: false, surnom: '' });
+    this.revenus.push(cle);
+    return { ok: true, boite: x.boite, case: x.case };
   }
 
   // ---- pour les tests -------------------------------------------------------------------------------------------------

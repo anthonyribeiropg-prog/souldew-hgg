@@ -41,6 +41,13 @@ export const ENS = {
     pretMaxMs: 30 * 60000, // un prêt jamais rendu : l'ami reprend sa copie d'origine
     burst: 3, everyMs: 10000,
   },
+  cimetiere: {
+    boite: 17, // la boîte 18 du PC (index), puis les précédentes : comme moveToGraveyard (shared/gen4save.mjs)
+    retardMs: 4000, // entre deux essais de rangement qui n'ont pas pris (jeu pas libre, lecture ratée)
+    plusTardMs: 5 * 60000, // « Plus tard » : la notification revient après ce temps, ou dès qu'un autre Pokémon meurt
+    afficheMs: 12000, // un résultat (rangé, revenu, refusé) reste affiché ce temps
+    protegeMs: 120000, // un Pokémon que le Pacte vient de sortir du PC n'y est pas remis avant que son lien soit revenu
+  },
   pacte: {
     voteMs: 60000, // temps laissé aux trois joueurs
     readyMs: 20000, // temps pour relever les trois Pokémon

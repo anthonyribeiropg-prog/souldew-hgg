@@ -18,6 +18,7 @@ import {
   HorlogeAppel, RateLimit, APPEL_OPS, PACTE_OPS,
 } from '/shared/ensemble.mjs';
 import { AppelDesk } from '/shared/ensemble-appel.mjs';
+import { pkEnBase64, pkDeBase64, lirePk } from '/shared/ensemble-pk.mjs';
 import { PacteDesk } from '/shared/ensemble-pacte.mjs';
 import * as Run from './run.mjs';
 
@@ -116,6 +117,8 @@ export class EnsembleHub {
     this.entrees = new Map(); // slot → RateLimit des positions reçues
     this.envoye = { pos: '', posAt: 0, badges: '', badgesAt: 0, badgesRelais: 0, statut: '', statutAt: 0 };
     this.ecrit = { coequipiers: '', minima: '' };
+    // le cimetière en direct (les morts du Soul Link vont au PC) : ce que l'interface montre et l'essai en cours
+    this.cim = { attente: '', occupe: false, plusTard: null, dernier: null, erreur: null, retour: null, essaiAt: 0, echec: '', demande: false, protege: new Map() };
     this.source = null;
     this.doc = null;
     this.manifest = null;
@@ -203,7 +206,8 @@ export class EnsembleHub {
   setMemoire(mem) {
     this.mem = mem || null;
     this.appel.mem = this.mem;
-    this.pacte.mem = this.mem;
+    // (le Pacte ne relève que par moi : la copie d'origine d'un Pokémon rangé au PC lui revient d'ici)
+    this.pacte.mem = this.mem ? { ranimer: (cle) => this._ranimerPacte(cle) } : null;
     this.envoye = { ...this.envoye, pos: '', badges: '', statut: '' };
     this.ecrit = { coequipiers: '', minima: '' };
     if (this.mem) Promise.resolve(this.mem.annoncerHote?.()).catch(() => {});
@@ -321,6 +325,125 @@ export class EnsembleHub {
     }
     this.appel.tick().catch((e) => console.warn('appel', e));
     this.pacte.tick();
+    this._tickCimetiere().catch((e) => console.warn('cimetiere', e));
+  }
+
+  // ---- le cimetière en direct : les morts du Soul Link vont au PC --------------------------------------------------------
+  // Un Pokémon de MON équipe est « mort » quand son lien est mort dans le document de la partie. On le range dans la boîte 18 du PC
+  // (ou la boîte libre précédente) dans la RAM du jeu en cours, à l'état libre seulement, jamais le dernier Pokémon de l'équipe.
+  // Par défaut on le propose (une notification, un clic) ; le réglage « automatique » est gardé par joueur dans le document.
+  cimetiereAuto() {
+    return !!this.doc?.get(`ens:auto:${this.me}`, false);
+  }
+  setCimetiereAuto(v) {
+    this.doc?.set(`ens:auto:${this.me}`, !!v);
+    this._emit();
+  }
+  /** La copie d'origine (236 octets) d'un de mes Pokémon rangés au PC, ou null. */
+  _copie(cle) {
+    return pkDeBase64(this.doc?.get(`ens:pc:${cle}`, null)?.pk);
+  }
+  /** Mes Pokémon d'équipe dont le lien est mort : [{ cle, area, espece, niveau, index }]. */
+  mortsEnEquipe() {
+    if (!this.liens || !this.mem) return [];
+    const equipe = this.mem.lireEquipe?.() || [];
+    if (!equipe.length) return [];
+    const now = this.now();
+    for (const [cle, fin] of this.cim.protege) if (fin <= now) this.cim.protege.delete(cle);
+    const out = [];
+    for (const z of this.liens.zones()) {
+      if (!z.morte) continue;
+      const cle = this.liens.cleDe(z.area, this.me);
+      const m = cle && equipe.find((x) => x.cle === cle);
+      if (m && !m.oeuf && !this.cim.protege.has(cle)) out.push({ cle, area: z.area, espece: m.espece, niveau: m.niveau, index: m.index });
+    }
+    return out.sort((a, b) => a.index - b.index);
+  }
+  /** Pour l'interface : ce qui attend, le dernier résultat, l'erreur, le Pokémon revenu du PC par un pacte. */
+  cimetiere() {
+    const now = this.now();
+    const c = this.cim;
+    const frais = (x) => (x && now - x.at < ENS.cimetiere.afficheMs ? x : null);
+    return {
+      morts: this.actif() ? this.mortsEnEquipe() : [], auto: this.cimetiereAuto(), occupe: c.occupe, attend: c.demande, boite: ENS.cimetiere.boite + 1,
+      dernier: frais(c.dernier), erreur: c.erreur, retour: frais(c.retour), reporte: !!c.plusTard && now < c.plusTard.jusqua,
+      sure: !!this.mem?.ecritureSure?.(),
+    };
+  }
+  /** « Plus tard » : la notification revient dans quelques minutes, ou quand un autre Pokémon meurt. */
+  plusTard() {
+    const morts = this.mortsEnEquipe();
+    this.cim.plusTard = { cles: morts.map((m) => m.cle).join(','), jusqua: this.now() + ENS.cimetiere.plusTardMs };
+    this._emit();
+  }
+  /** « Ranger » : un clic. Rend le résultat de `rangerAuPc` (le même qu'en automatique). */
+  async ranger() {
+    this.cim.demande = true;
+    this.cim.erreur = null;
+    this._emit();
+    return this._tickCimetiere();
+  }
+  async _tickCimetiere() {
+    const c = this.cim;
+    if (!this.actif() || !this.mem || c.occupe) return null;
+    const morts = this.mortsEnEquipe();
+    const cles = morts.map((m) => m.cle);
+    const sig = cles.join(',');
+    if (sig !== c.attente) {
+      c.attente = sig;
+      if (c.plusTard && !sig.split(',').every((k) => c.plusTard.cles.split(',').includes(k))) c.plusTard = null; // (un autre est mort : on le redit)
+      this._emit();
+    }
+    if (!cles.length) {
+      c.demande = false;
+      if (c.erreur) { c.erreur = null; c.echec = ''; this._emit(); }
+      return null;
+    }
+    const pacteOuvert = !!this.pacte.courant && !this.pacte.courant.end;
+    if (pacteOuvert || !this.mem.momentSur?.()) return null; // (jamais en combat, menu, script ; pas pendant un pacte)
+    const demande = c.demande;
+    if (!demande && !this.cimetiereAuto()) return null;
+    const maintenant = this.now();
+    const signature = `${sig}|${this.mem.lireEquipe?.().length}`;
+    if (!demande && (maintenant - c.essaiAt < ENS.cimetiere.retardMs || c.echec === signature)) return null; // (rien n'a changé depuis le refus : on n'insiste pas)
+    c.demande = false;
+    c.occupe = true;
+    c.essaiAt = maintenant;
+    this._emit();
+    let r = null;
+    try {
+      r = await this.mem.rangerAuPc(cles, { boite: ENS.cimetiere.boite });
+      if (r?.ok) {
+        for (const x of r.ranges) this.doc?.set(`ens:pc:${x.cle}`, { pk: pkEnBase64(x.pk), at: Date.now() }); // (la copie d'origine : pour le retour du Pacte)
+        c.dernier = { at: this.now(), boite: (r.boite ?? ENS.cimetiere.boite) + 1, ranges: r.ranges.map((x) => ({ cle: x.cle, espece: x.espece, niveau: x.niveau, boite: x.boite + 1 })), gardes: r.gardes || [] };
+        c.erreur = null;
+        c.echec = '';
+      } else {
+        c.erreur = r?.erreur || 'ecriture';
+        c.echec = ['dernier', 'pleine', 'pasdepause'].includes(c.erreur) ? signature : '';
+      }
+    } catch (e) {
+      c.erreur = 'ecriture';
+      console.warn('rangerAuPc', e);
+    } finally {
+      c.occupe = false;
+      this._emit();
+    }
+    return r;
+  }
+  /** Le Pacte relève mon Pokémon : dans l'équipe, ou revenu du PC où le cimetière l'avait rangé (sa copie d'origine est dans le document). */
+  async _ranimerPacte(cle) {
+    const copie = this._copie(cle);
+    const r = await this.mem.ranimer(cle, { copie });
+    if (r?.ok) {
+      this.cim.protege.set(cle, this.now() + ENS.cimetiere.protegeMs); // (son lien est encore « mort » dans le document jusqu'à la fin du pacte)
+      if (r.dePc || r.auPc) {
+        this.cim.retour = { at: this.now(), cle, espece: copie ? lirePk(copie).espece : 0, revenu: !!r.dePc, boite: Number.isInteger(r.boite) ? r.boite + 1 : null };
+        if (r.dePc) this.doc?.set(`ens:pc:${cle}`, null);
+      }
+      this._emit();
+    }
+    return r;
   }
 
   /** Ce que la ROM doit savoir des coéquipiers : leurs positions (≤ 10 Hz, quand elles changent) et leurs badges. */
