@@ -1174,11 +1174,11 @@ test('cimetière : le retour du PC dans l’équipe (Pacte) – copie d’origin
   assert.equal(r.equipeEnRam().length, 2);
   // pas de copie d'origine : il reste au PC
   assert.deepEqual(await m.sortirDuPc(cle, {}), { ok: false, erreur: 'sansCopie' });
-  assert.deepEqual(await m.ranimer(cle, {}), { ok: true, auPc: true, boite: 17 });
+  assert.deepEqual(await m.ranimer(cle, {}), { ok: true, auPc: true, boite: 17, espece: 25 });
   // une copie d'un AUTRE Pokémon : refusée
   assert.equal((await m.sortirDuPc(cle, { copie: MONS[4] })).erreur, 'sansCopie');
   const dedans = await m.ranimer(cle, { copie: rg.ranges[0].pk });
-  assert.deepEqual(dedans, { ok: true, revenu: true, dePc: true, boite: 17 });
+  assert.deepEqual(dedans, { ok: true, revenu: true, dePc: true, boite: 17, espece: 25 });
   const eq = r.equipeEnRam();
   assert.deepEqual(eq.map((p) => PK.clePk(p)), [PK.clePk(MONS[0]), PK.clePk(MONS[2]), cle], 'à la fin de l’équipe');
   const l = PK.lirePk(eq[2]);
@@ -1193,7 +1193,7 @@ test('cimetière : le retour du PC dans l’équipe (Pacte) – copie d’origin
   r2.mets([...r2.equipeEnRam(), MONS[1]], null);
   assert.equal(r2.equipeEnRam().length, 6);
   assert.equal((await m2.sortirDuPc(cle, { copie: rg2.ranges[0].pk })).erreur, 'pleine');
-  assert.deepEqual(await m2.ranimer(cle, { copie: rg2.ranges[0].pk }), { ok: true, auPc: true, boite: 17 });
+  assert.deepEqual(await m2.ranimer(cle, { copie: rg2.ranges[0].pk }), { ok: true, auPc: true, boite: 17, espece: 25 });
   assert.notEqual(m2.trouverAuPc(cle), null, 'toujours au PC');
 });
 
@@ -1250,7 +1250,7 @@ test('cimetière (ROM v3) : la ROM exécute la commande du PC entre deux images 
   // la reprise : sans copie d'origine, la ROM refait les statistiques
   r.jeu.enFenetre = () => false;
   const back = await m.ranimer(cle);
-  assert.deepEqual(back, { ok: true, revenu: true, dePc: true, boite: 17 });
+  assert.deepEqual(back, { ok: true, revenu: true, dePc: true, boite: 17, espece: 25 });
   assert.equal(r.equipeEnRam().length, 4);
   assert.equal(PK.lirePk(r.equipeEnRam()[3]).pv > 0, true, 'soigné');
   assert.equal(m.trouverAuPc(cle), null);

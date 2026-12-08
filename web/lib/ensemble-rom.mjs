@@ -546,7 +546,7 @@ export class MemoireRom extends MemoireEnsemble {
       const e = this._equipeSouple();
       if (e && !e.cles.includes(cle) && !e.cles.includes(null)) { // (pas dans l'équipe : rien à relever ici)
         const place = this.trouverAuPc(cle);
-        return place ? { ok: true, auPc: true, boite: place.boite } : { ok: true };
+        return place ? { ok: true, auPc: true, boite: place.boite, espece: place.espece } : { ok: true };
       }
       return { ok: false, erreur: 'unsafe' };
     }
@@ -560,13 +560,13 @@ export class MemoireRom extends MemoireEnsemble {
     const place = this.trouverAuPc(cle);
     if (!place) return { ok: true }; // (ni dans l'équipe ni au PC : chez un ami, ou rien à faire)
     const r = await this._sortirViaRom(cle);
-    return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite } : { ok: true, auPc: true, boite: place.boite, raison: r.erreur };
+    return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite, espece: place.espece } : { ok: true, auPc: true, boite: place.boite, espece: place.espece, raison: r.erreur };
   }
   /** Où est ce Pokémon dans le PC ? { boite, case } (boîte de 0 à 29) ou null. */
   trouverAuPc(cle) {
     const pc = this._pcBrut();
     const x = pc?.trouver(cle);
-    return x ? { boite: x.boite, case: x.case } : null;
+    return x ? { boite: x.boite, case: x.case, espece: x.espece } : null;
   }
   async _relirePc() {
     for (let i = 0; i < 6; i++) {
@@ -682,7 +682,7 @@ export class MemoireRom extends MemoireEnsemble {
         const e = this._equipeSouple();
         if (e && !e.cles.includes(cle) && !e.cles.includes(null)) { // (pas dans l'équipe : rien à relever ici)
           const place = this.trouverAuPc(cle);
-          return place ? { ok: true, auPc: true, boite: place.boite } : { ok: true };
+          return place ? { ok: true, auPc: true, boite: place.boite, espece: place.espece } : { ok: true };
         }
         return { ok: false, erreur: 'unsafe' };
       }
@@ -691,9 +691,9 @@ export class MemoireRom extends MemoireEnsemble {
         if (i < 0) {
           const place = this.trouverAuPc(cle);
           if (!place) return { ok: true }; // (ni dans l'équipe ni au PC : chez un ami, ou rien à faire)
-          if (!copie || e.n >= 6 || !this.peutAvancer()) return { ok: true, auPc: true, boite: place.boite };
+          if (!copie || e.n >= 6 || !this.peutAvancer()) return { ok: true, auPc: true, boite: place.boite, espece: place.espece };
           const r = await this._sortirDuPcDans(e, cle, copie);
-          return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite } : { ok: true, auPc: true, boite: place.boite, raison: r.erreur };
+          return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite, espece: place.espece } : { ok: true, auPc: true, boite: place.boite, espece: place.espece, raison: r.erreur };
         }
         const l = lirePk(e.pks[i]);
         const pks = e.pks.slice();

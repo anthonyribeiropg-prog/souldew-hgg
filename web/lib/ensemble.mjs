@@ -438,7 +438,7 @@ export class EnsembleHub {
     if (r?.ok) {
       this.cim.protege.set(cle, this.now() + ENS.cimetiere.protegeMs); // (son lien est encore « mort » dans le document jusqu'à la fin du pacte)
       if (r.dePc || r.auPc) {
-        this.cim.retour = { at: this.now(), cle, espece: copie ? lirePk(copie).espece : 0, revenu: !!r.dePc, boite: Number.isInteger(r.boite) ? r.boite + 1 : null };
+        this.cim.retour = { at: this.now(), cle, espece: r.espece || (copie ? lirePk(copie).espece : 0), revenu: !!r.dePc, boite: Number.isInteger(r.boite) ? r.boite + 1 : null };
         if (r.dePc) this.doc?.set(`ens:pc:${cle}`, null);
       }
       this._emit();

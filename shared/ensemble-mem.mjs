@@ -162,7 +162,7 @@ export class MemoireFactice extends MemoireEnsemble {
   ecritureSure() { return !!this.sure; }
   trouverAuPc(cle) {
     const x = this.pc.find((p) => p.cle === cle);
-    return x ? { boite: x.boite, case: x.case } : null;
+    return x ? { boite: x.boite, case: x.case, espece: 0 } : null;
   }
   async rangerAuPc(cles, { boite = 17 } = {}) {
     if (!this.sure) return { ok: false, erreur: 'pasdepause' };
