@@ -16,7 +16,7 @@
 //        relecture. NON VÉRIFIÉ sur la ROM : à remplacer par des commandes de la ROM (reperage-rom.md : « retirer
 //        l'emplacement k de mon équipe et le garder dans la zone ») si l'écriture directe se montre fragile.
 import { MemoireEnsemble } from '/shared/ensemble-mem.mjs';
-import { lirePk, pkValide, clePk, appliquerEtatPk, PK_TAILLE, PK } from '/shared/ensemble-pk.mjs';
+import { lirePk, pkValide, pkStable, clePk, appliquerEtatPk, PK_TAILLE, PK } from '/shared/ensemble-pk.mjs';
 import { decryptPK4, encryptPK4 } from '/shared/gen4save.mjs';
 
 export const ZONE = 0x023dfc00;
@@ -32,6 +32,8 @@ export const OFF = {
   preteFin: 0x258, // 236 (R)
   retour: 0x344, // PV u16, PV max u16, statut u32, PP × 4, K.O. u8
   acquittement: 0x3f8, // (hôte) : le numéro de demande dont le retour a été lu
+  capacites: 0x354, // (ROM, contrat v3) bit 0 : la ROM exécute les commandes du PC
+  pc: 0x380, // (contrat v3) commande du PC : seq_demande u32 (H), seq_fait u32 (R), op / boîte / case / masque (H), état / nombre / raison (R)
 };
 /** Un bloc de coéquipier : 24 octets. */
 export const BLOC = { taille: 24, actif: 0, sprite: 2, carte: 4, x: 6, z: 8, y: 10, direction: 12, seq: 16  };
@@ -53,6 +55,8 @@ export const EQUIPE = { pointeur: 0x02111880, capacite: 0xa0, nombre: 0xa4, prem
 export const PC = { debut: 0x10010, boites: 30, cases: 30, tailleBoite: 0x1000, pk: 136, ouverte: 30 * 0x1000, drapeaux: 30 * 0x1000 + 4 };
 /** Une case de boîte vide telle que le jeu la fabrique : des zéros chiffrés (mesuré : identique à la RAM de la ROM). */
 const CASE_VIDE = encryptPK4(new Uint8Array(PC.pk));
+/** Combien d'images attendre (une à une, jeu arrêté) un instant où les Pokémon qu'on touche se lisent juste : dans l'hôte, environ une sur dix pour une équipe de trois dont le premier est relu à chaque image, une sur deux dans DeSmuME. */
+const IMAGES_MAX = 60;
 /** La boîte où l'on range les morts (la 18e, comme `moveToGraveyard`), puis les précédentes. */
 export const BOITE_MORTS = 17;
 
@@ -219,23 +223,42 @@ export class MemoireRom extends MemoireEnsemble {
     const base = p ? u32(p, 0) : 0;
     return base >= 0x02000000 && base < 0x02400000 ? base : 0;
   }
-  /** L'équipe telle que la RAM la montre : { base, pks, extras } ; null si la structure bouge (un Pokémon à moitié chiffré : voir l'en-tête). */
-  _equipeBrute() {
+  /**
+   * L'équipe telle que la RAM la montre, Pokémon par Pokémon : { base, n, pks (les octets, valides ou non), valides, cles (null : un Pokémon
+   * à moitié chiffré dont on ne connaît pas la clé), extras, complet }. La clé d'un Pokémon qu'on ne peut pas lire à cet instant vient de
+   * la dernière lecture juste de la même place (même personnalité) : on n'a pas besoin de lire ce qu'on ne touche pas.
+   */
+  _equipeSouple() {
     const base = this._base();
     if (!base) return null;
     const n = local(this.emu.read(base + EQUIPE.nombre, 4));
     const nb = n ? u32(n, 0) : 0;
     if (nb < 0 || nb > 6) return null;
-    const out = [];
+    const pks = [];
+    const valides = [];
+    const cles = [];
+    const pids = [];
+    const vu = this.ids && this.ids.base === base && this.ids.n === nb ? this.ids : null;
     for (let i = 0; i < nb; i++) {
       const pk = local(this.emu.read(base + EQUIPE.premier + i * PK_TAILLE, PK_TAILLE));
-      if (!pk || !pkValide(pk)) return null; // (la structure bouge : on ne touche à rien)
-      out.push(pk);
+      if (!pk) return null;
+      const ok = pkStable(pk);
+      const pid = u32(pk, 0);
+      pks.push(pk);
+      valides.push(ok);
+      pids.push(pid);
+      cles.push(ok ? clePk(pk) : vu && vu.pids[i] === pid ? vu.cles[i] : null);
     }
     const ex = local(this.emu.read(base + EQUIPE.aprijus, 6 * EQUIPE.aprijusTaille));
     if (!ex) return null;
     const extras = Array.from({ length: 6 }, (_, i) => ex.slice(i * EQUIPE.aprijusTaille, (i + 1) * EQUIPE.aprijusTaille));
-    return { base, pks: out, extras };
+    this.ids = { base, n: nb, pids, cles: cles.slice() };
+    return { base, n: nb, pks, valides, cles, pids, extras, complet: valides.every(Boolean) };
+  }
+  /** L'équipe, seulement si tous les Pokémon se lisent juste à cet instant : { base, pks, extras } ; sinon null (la structure bouge : on ne touche à rien). */
+  _equipeBrute() {
+    const e = this._equipeSouple();
+    return e && e.complet ? e : null;
   }
   lireEquipe() {
     const e = this._equipeBrute();
@@ -258,37 +281,67 @@ export class MemoireRom extends MemoireEnsemble {
     this.verrou = suite.catch(() => {});
     return suite;
   }
-  /** L'émulateur sait-il avancer d'une image puis s'arrêter (`step`) ? Sans lui, aucune écriture sûre dans l'équipe. */
-  ecritureSure() {
+  /** L'émulateur sait-il avancer d'une image puis s'arrêter (`step`) ? */
+  peutAvancer() {
     const e = this.emu;
     return !!e && typeof e.step === 'function' && typeof e.resume === 'function';
   }
+  /** La ROM exécute-t-elle elle-même les commandes du PC (contrat v3) ? Entre deux images, hors de la boucle du jeu : rien ne peut abîmer un Pokémon. */
+  pcRom() {
+    const b = this._lire(OFF.capacites, 4);
+    return !!b && (u32(b, 0) & 1) === 1;
+  }
+  /** Peut-on déplacer des Pokémon sans risque pour eux ? (la ROM s'en charge, ou on sait arrêter l'image pour écrire nous-mêmes) */
+  ecritureSure() {
+    return this.pcRom() || this.peutAvancer();
+  }
   /**
-   * Fait `fn(e, { sur })` sur une image où TOUTE l'équipe se lit juste, l'émulateur arrêté pendant les écritures (voir
-   * l'en-tête : le jeu relit les Pokémon à chaque image, un octet écrit pendant qu'il en rechiffre un l'abîme pour de bon).
-   * `fn` rend { ok, … } ; `exige` : refuse sans pas à pas. Le jeu est relancé à la fin (sauf si le joueur l'avait arrêté).
+   * Fait `fn(e)` sur une image où les Pokémon qu'on va toucher se lisent juste, l'émulateur arrêté pendant les écritures (voir l'en-tête :
+   * le jeu relit les Pokémon à chaque image, un octet écrit pendant qu'il en rechiffre un l'abîme pour de bon). `besoin(e)` : la première
+   * place dont le Pokémon sera réécrit ou déplacé (les Pokémon d'avant ne sont pas touchés : qu'ils soient à moitié chiffrés ne gêne pas ;
+   * une clé inconnue compte comme « à toucher ») ; sans lui : toute l'équipe. `fn` rend { ok, … } ; `exige` : refuse sans pas à pas. Le jeu
+   * est relancé à la fin (sauf si le joueur l'avait arrêté). Au plus `IMAGES_MAX` images d'attente (une centaine de ms chacune dans l'hôte).
    */
-  async _surUnInstantSur(fn, { exige = false } = {}) {
+  async _surUnInstantSur(fn, { exige = false, besoin = null } = {}) {
     const emu = this.emu;
     if (!emu?.ready) return { ok: false, erreur: 'illisible' };
     if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
-    if (!this.ecritureSure()) {
+    // Un Pokémon qu'on va toucher doit se lire juste ET être, octet pour octet, comme à la dernière image où on l'a lu juste : un Pokémon que
+    // le jeu est en train de relire change d'une image à l'autre (mesuré : jamais deux fois pareil), un reste de chiffrement ne se voit pas
+    // toujours de l'intérieur, et un Pokémon qui ne revient jamais à ce qu'il était est un Pokémon qu'on ne touche pas.
+    let ref = null; // { n, pks: [octets du Pokémon à sa dernière lecture juste, ou null] }
+    const retient = (e) => {
+      if (!e) return;
+      if (!ref || ref.n !== e.n) ref = { n: e.n, pks: Array(e.n).fill(null) };
+      e.valides.forEach((ok, i) => { if (ok) ref.pks[i] = e.pks[i].slice(); });
+    };
+    const pret = (e) => {
+      if (!e) return false;
+      e.depuis = besoin ? Math.max(0, Math.min(e.n, besoin(e))) : 0;
+      for (let i = e.depuis; i < e.n; i++) {
+        if (!e.valides[i] || !ref || ref.n !== e.n || !ref.pks[i] || !ref.pks[i].every((v, j) => v === e.pks[i][j])) return false;
+      }
+      return true;
+    };
+    if (!this.peutAvancer()) {
       if (exige) return { ok: false, erreur: 'pasdepause' };
-      const e = this._equipeBrute();
-      return e ? fn(e, { sur: false }) : { ok: false, erreur: 'illisible' };
+      const e = this._equipeSouple();
+      return e && e.complet ? fn(Object.assign(e, { depuis: 0 }), { sur: false }) : { ok: false, erreur: 'illisible' };
     }
     // (un lecteur qui n'est pas en train de jouer – lien de deux consoles, fin de partie – ne rend pas la RAM : on ne lui demande pas d'avancer)
     if (!(await emu.fresh())) return { ok: false, erreur: 'illisible' };
     const etaitEnPause = !!emu.paused?.();
+    retient(this._equipeSouple()); // (l'image où l'on est : la première référence)
     try {
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < IMAGES_MAX; i++) {
         if (i > 0 || !etaitEnPause) { // (le joueur a arrêté le jeu : on essaie d'abord l'image où il s'est arrêté, sans en faire tourner une)
           const image = await emu.step(1); // (une image, puis pause : la RAM est celle de cette image)
           if (image === null || image === undefined) return { ok: false, erreur: 'illisible' };
         }
         if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
-        const e = this._equipeBrute();
-        if (e) return await fn(e, { sur: true });
+        const e = this._equipeSouple();
+        if (pret(e)) return await fn(e, { sur: true });
+        retient(e);
       }
       return { ok: false, erreur: 'illisible' };
     } finally {
@@ -305,66 +358,74 @@ export class MemoireRom extends MemoireEnsemble {
     return mons && nombre && aprijus ? { mons, nombre, aprijus } : null;
   }
   /**
-   * Écrit l'équipe entière (les Pokémon qui changent, leurs modificateurs d'Aprijus, puis le nombre) et relit : ok seulement si la RAM
-   * la montre telle quelle. Si ça n'a pas pris, on remet ce qu'il y avait. `pks` : de 0 à 6 structures ; `extras` : leurs 5 octets.
+   * Écrit l'équipe (les Pokémon qui changent, leurs modificateurs d'Aprijus, le nombre) et relit : ok seulement si la RAM la montre telle
+   * quelle. Si ça n'a pas pris, on remet ce qu'il y avait. `e` : l'équipe lue (`_equipeSouple`, avec `depuis`), `pks` : de 0 à 6 structures
+   * voulues (celles d'avant `e.depuis` sont les octets mêmes de la RAM : elles ne sont pas réécrites), `extras` : leurs 5 octets.
    */
-  async _poserEquipe(base, pks, extras = null) {
+  async _poserEquipe(e, pks, extras = null) {
+    const base = e.base;
     const avant = this._lireBrut(base);
+    if (!avant) return false;
     const voulu = new Uint8Array(6 * PK_TAILLE);
     pks.forEach((pk, i) => voulu.set(pk, i * PK_TAILLE));
     const ex = new Uint8Array(6 * EQUIPE.aprijusTaille);
     (extras || pks.map(() => null)).forEach((x, i) => { if (x && i < 6) ex.set(x.subarray(0, EQUIPE.aprijusTaille), i * EQUIPE.aprijusTaille); });
-    if (!avant) return false;
+    const ecrits = new Set();
     const poser = async (bloc, nombre, aprijus) => {
       let ok = true;
-      const decroit = nombre < u32(avant.nombre, 0);
+      const cur0 = this._lireBrut(base);
+      const decroit = nombre < u32(cur0.nombre, 0);
       if (decroit) ok = (await this._ecrire32(base + EQUIPE.nombre, nombre)) && ok; // (moins de Pokémon : le nombre d'abord)
       for (let i = 0; i < 6; i++) {
         const a = bloc.subarray(i * PK_TAILLE, (i + 1) * PK_TAILLE);
         const b = this._lireBrut(base)?.mons.subarray(i * PK_TAILLE, (i + 1) * PK_TAILLE);
-        if (!b || !a.every((v, j) => v === b[j])) ok = (await this.emu.writeChecked(base + EQUIPE.premier + i * PK_TAILLE, a)) && ok; // (seulement ce qui change)
+        if (!b || !a.every((v, j) => v === b[j])) { ecrits.add(i); ok = (await this.emu.writeChecked(base + EQUIPE.premier + i * PK_TAILLE, a)) && ok; } // (seulement ce qui change)
       }
       const cur = this._lireBrut(base);
       if (!cur || !aprijus.every((v, j) => v === cur.aprijus[j])) ok = (await this.emu.writeChecked(base + EQUIPE.aprijus, aprijus)) && ok;
       if (!decroit) ok = (await this._ecrire32(base + EQUIPE.nombre, nombre)) && ok;
       return ok;
     };
-    const relire = async () => {
-      for (let i = 0; i < 6; i++) {
-        if (!(await this.emu.fresh())) return null;
-        const r = this._equipeBrute();
-        if (r) return r;
+    // Relu comme la RAM le montre : le nombre, les Aprijus, et les places réécrites octet pour octet (celles d'avant `depuis` ne sont pas
+    // lues : à moitié chiffrées, elles ne se liraient pas, et on n'y a pas touché).
+    const verifie = async (bloc, nombre, aprijus, places) => {
+      for (let essai = 0; essai < 6; essai++) {
+        if (!(await this.emu.fresh())) return false;
+        const r = this._lireBrut(base);
+        if (r && u32(r.nombre, 0) === nombre && aprijus.every((v, j) => v === r.aprijus[j])
+          && [...places].every((i) => r.mons.subarray(i * PK_TAILLE, (i + 1) * PK_TAILLE).every((v, j) => v === bloc[i * PK_TAILLE + j]))) return true;
+        if (this.peutAvancer()) return false; // (jeu arrêté : ce qu'on lit est définitif)
       }
-      return null;
+      return false;
     };
-    const identique = (r, bloc, nombre, aprijus) => !!r && r.pks.length === nombre
-      && r.pks.every((p, i) => p.every((v, j) => v === bloc[i * PK_TAILLE + j]))
-      && r.extras.every((x, i) => x.every((v, j) => v === aprijus[i * EQUIPE.aprijusTaille + j]));
     const ok = await poser(voulu, pks.length, ex);
-    if (ok && identique(await relire(), voulu, pks.length, ex)) return true;
+    if (ok && await verifie(voulu, pks.length, ex, ecrits)) return true;
     // (ça n'a pas pris : on remet ce qu'il y avait)
+    const places = new Set(ecrits);
     await poser(avant.mons, u32(avant.nombre, 0), avant.aprijus);
+    for (const i of ecrits) places.add(i);
     return false;
   }
   async reserverPokemon(index) {
     return this._enFile(async () => {
       if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
       return this._surUnInstantSur(async (e) => {
-        if (index < 0 || index >= e.pks.length || e.pks.length < 2) return { ok: false, erreur: 'absent' };
+        if (index < 0 || index >= e.n || e.n < 2) return { ok: false, erreur: 'absent' };
         const pk = e.pks[index].slice();
         const garde = e.pks.map((_, i) => i).filter((i) => i !== index);
-        return (await this._poserEquipe(e.base, garde.map((i) => e.pks[i]), garde.map((i) => e.extras[i]))) ? { ok: true, pk } : { ok: false, erreur: 'ecriture' };
-      });
+        return (await this._poserEquipe(e, garde.map((i) => e.pks[i]), garde.map((i) => e.extras[i]))) ? { ok: true, pk } : { ok: false, erreur: 'ecriture' };
+      }, { besoin: () => index });
     });
   }
   async restituerPokemon(pk) {
     return this._enFile(async () => {
       if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
+      const cle = clePk(pk);
       return this._surUnInstantSur(async (e) => {
-        if (e.pks.length >= 6) return { ok: false, erreur: 'pleine' };
-        if (e.pks.some((p) => clePk(p) === clePk(pk))) return { ok: true }; // (déjà là : une restitution rejouée)
-        return (await this._poserEquipe(e.base, [...e.pks, pk], [...e.extras.slice(0, e.pks.length), null])) ? { ok: true } : { ok: false, erreur: 'ecriture' };
-      });
+        if (e.n >= 6) return { ok: false, erreur: 'pleine' };
+        if (e.cles.includes(cle)) return { ok: true }; // (déjà là : une restitution rejouée)
+        return (await this._poserEquipe(e, [...e.pks, pk], [...e.extras.slice(0, e.n), null])) ? { ok: true } : { ok: false, erreur: 'ecriture' };
+      }, { besoin: (e) => { const i = e.cles.findIndex((k, j) => k === null && e.pids[j] === u32(pk, 0)); return i < 0 ? e.n : i; } }); // (on ajoute à la fin : aucun Pokémon n'est touché, sauf un Pokémon de même personnalité qu'on ne peut pas lire : il pourrait être celui-là)
     });
   }
 
@@ -409,6 +470,98 @@ export class MemoireRom extends MemoireEnsemble {
   _adresseCase(base, boite, c) {
     return base + PC.debut + boite * PC.tailleBoite + c * PC.pk;
   }
+  /**
+   * Une commande du PC pour la ROM (contrat v3) : les paramètres, puis le numéro de séquence ; la ROM l'exécute à l'image suivante (état libre
+   * seulement) et répond par seq_fait. op : 1 ranger les emplacements du `masque` à partir de la boîte `boite`, 2 reprendre la case (`boite`,
+   * `c`), 3 soigner les emplacements du masque. → { ok, n, raison } ou { ok: false, erreur }.
+   */
+  async _commandePc(op, boite, c, masque) {
+    const a = this._lire(OFF.pc, 8);
+    if (!a) return { ok: false, erreur: 'illisible' };
+    const demande = u32(a, 0);
+    if (demande !== u32(a, 4)) return { ok: false, erreur: 'occupe' }; // (une commande qui n'a pas reçu de réponse : on ne les empile pas)
+    const seq = (demande + 1) >>> 0 || 1;
+    if (!(await this._ecrire(OFF.pc + 8, Uint8Array.of(op, boite, c, masque)))) return { ok: false, erreur: 'ecriture' };
+    if (!(await this._ecrire(OFF.pc, en32(seq)))) return { ok: false, erreur: 'ecriture' }; // (les paramètres d'abord, le numéro ensuite)
+    for (let i = 0; i < 80; i++) {
+      await this.emu.fresh();
+      const r = this._lire(OFF.pc, 16);
+      if (r && u32(r, 4) === seq) return { ok: r[12] === 1, n: r[13], raison: r[14] };
+    }
+    return { ok: false, erreur: 'delai' };
+  }
+  /** Les raisons d'un refus de la ROM. */
+  _refusRom(r, pleine = 'pleine') {
+    return { ok: false, erreur: r.erreur || { 1: 'unsafe', 2: 'pleine', 3: 'dernier', 4: pleine, 5: 'inactif' }[r.raison] || 'ecriture' };
+  }
+  /** Lecture de l'équipe où chaque emplacement a sa clé (la ROM veut des emplacements) : on relit tant qu'un Pokémon est à moitié chiffré. */
+  async _equipeAvecCles() {
+    for (let i = 0; i < 40; i++) {
+      const e = this._equipeSouple();
+      if (e && !e.cles.includes(null)) return e;
+      if (!(await this.emu.fresh())) return null;
+    }
+    return null;
+  }
+  async _rangerViaRom(cles, boite) {
+    if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
+    const e = await this._equipeAvecCles();
+    if (!e) return { ok: false, erreur: 'illisible' };
+    const veut = new Set(cles);
+    let idx = e.cles.map((k, i) => [i, k]).filter(([, k]) => veut.has(k)).map(([i]) => i);
+    if (!idx.length) return { ok: false, erreur: 'absent' };
+    const gardes = [];
+    if (idx.length >= e.n) {
+      gardes.push(e.cles[idx[0]]); // (jamais le dernier Pokémon de l'équipe : le premier reste ; la ROM le refait de son côté)
+      idx = idx.slice(1);
+    }
+    if (!idx.length) return { ok: false, erreur: 'dernier', gardes };
+    const niveaux = new Map((this.derniere?.liste || []).map((x) => [x.cle, x.niveau]));
+    const r = await this._commandePc(1, boite, 0, idx.reduce((m, i) => m | (1 << i), 0));
+    if (!r.ok) return { ...this._refusRom(r), gardes };
+    const pc = await this._relirePc();
+    const ranges = [];
+    for (const i of idx) {
+      const x = pc?.trouver(e.cles[i]);
+      if (x) ranges.push({ cle: e.cles[i], espece: x.espece, niveau: e.valides[i] ? lirePk(e.pks[i]).niveau : niveaux.get(e.cles[i]) || 0, boite: x.boite, case: x.case, pk: e.valides[i] ? e.pks[i].slice() : null });
+    }
+    return ranges.length ? { ok: true, ranges, gardes, boite } : { ok: false, erreur: 'ecriture', gardes };
+  }
+  async _sortirViaRom(cle) {
+    if (!this.momentSur()) return { ok: false, erreur: 'unsafe' };
+    const pc = this._pcBrut();
+    const x = pc?.trouver(cle);
+    if (!x) return { ok: false, erreur: 'absent' };
+    const e = this._equipeSouple();
+    if (!e) return { ok: false, erreur: 'illisible' };
+    if (e.n >= 6) return { ok: false, erreur: 'pleine' };
+    const r = await this._commandePc(2, x.boite, x.case, 0);
+    if (!r.ok) return this._refusRom(r);
+    const apres = await this._relirePc();
+    return apres && apres.trouver(cle) === null ? { ok: true, boite: x.boite, case: x.case } : { ok: false, erreur: 'ecriture' };
+  }
+  /** `ranimer` par la ROM : soigné dans l'équipe (op 3), ou sorti du PC (op 2). Toujours ok sauf si le jeu ne répond pas. */
+  async _ranimerViaRom(cle) {
+    if (!this.momentSur()) {
+      const e = this._equipeSouple();
+      if (e && !e.cles.includes(cle) && !e.cles.includes(null)) { // (pas dans l'équipe : rien à relever ici)
+        const place = this.trouverAuPc(cle);
+        return place ? { ok: true, auPc: true, boite: place.boite } : { ok: true };
+      }
+      return { ok: false, erreur: 'unsafe' };
+    }
+    const e = await this._equipeAvecCles();
+    if (!e) return { ok: false, erreur: 'illisible' };
+    const i = e.cles.indexOf(cle);
+    if (i >= 0) {
+      const r = await this._commandePc(3, 0, 0, 1 << i);
+      return r.ok ? { ok: true, revenu: true } : { ok: false, erreur: this._refusRom(r).erreur };
+    }
+    const place = this.trouverAuPc(cle);
+    if (!place) return { ok: true }; // (ni dans l'équipe ni au PC : chez un ami, ou rien à faire)
+    const r = await this._sortirViaRom(cle);
+    return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite } : { ok: true, auPc: true, boite: place.boite, raison: r.erreur };
+  }
   /** Où est ce Pokémon dans le PC ? { boite, case } (boîte de 0 à 29) ou null. */
   trouverAuPc(cle) {
     const pc = this._pcBrut();
@@ -430,13 +583,14 @@ export class MemoireRom extends MemoireEnsemble {
    * boite, case, pk }], gardes: [cle], boite } (`pk` : la copie d'origine de 236 octets, pour le retour : le PC n'en garde que 136).
    */
   async rangerAuPc(cles, { boite = BOITE_MORTS } = {}) {
+    if (this.pcRom()) return this._enFile(() => this._rangerViaRom(cles, boite)); // (la ROM le fait entre deux images : le chemin sûr)
+    const veut = new Set(cles);
     return this._enFile(() => this._surUnInstantSur(async (e) => {
-      const veut = new Set(cles);
-      let idx = e.pks.map((pk, i) => [i, clePk(pk)]).filter(([, k]) => veut.has(k)).map(([i]) => i);
+      let idx = e.cles.map((k, i) => [i, k]).filter(([, k]) => veut.has(k)).map(([i]) => i);
       if (!idx.length) return { ok: false, erreur: 'absent' };
       const gardes = [];
-      if (idx.length >= e.pks.length) {
-        gardes.push(clePk(e.pks[idx[0]])); // (jamais le dernier Pokémon de l'équipe : le premier reste)
+      if (idx.length >= e.n) {
+        gardes.push(e.cles[idx[0]]); // (jamais le dernier Pokémon de l'équipe : le premier reste)
         idx = idx.slice(1);
       }
       if (!idx.length) return { ok: false, erreur: 'dernier', gardes };
@@ -460,12 +614,12 @@ export class MemoireRom extends MemoireEnsemble {
       const drapeaux = pris.reduce((f, x) => f | (1 << x.boite), pc.drapeaux) >>> 0; // (le jeu n'écrit que les boîtes marquées modifiées)
       if (ok && drapeaux !== pc.drapeaux) ok = await this._ecrire32(pc.base + PC.debut + PC.drapeaux, drapeaux);
       const relu = ok ? await this._relirePc() : null;
-      if (!relu || !pris.every((x) => relu.cases.find((c) => c.boite === x.boite && c.case === x.case)?.cle === clePk(e.pks[x.i])) || relu.drapeaux !== drapeaux) {
+      if (!relu || !pris.every((x) => relu.cases.find((c) => c.boite === x.boite && c.case === x.case)?.cle === e.cles[x.i]) || relu.drapeaux !== drapeaux) {
         await annuler();
         return { ok: false, erreur: 'ecriture', gardes };
       }
       // 2. l'équipe
-      if (!(await this._poserEquipe(e.base, garde.map((i) => e.pks[i]), garde.map((i) => e.extras[i])))) {
+      if (!(await this._poserEquipe(e, garde.map((i) => e.pks[i]), garde.map((i) => e.extras[i])))) {
         await annuler();
         return { ok: false, erreur: 'ecriture', gardes };
       }
@@ -474,7 +628,7 @@ export class MemoireRom extends MemoireEnsemble {
         return { cle: l.cle, espece: l.espece, niveau: l.niveau, boite: x.boite, case: x.case, pk: e.pks[x.i].slice() };
       });
       return { ok: true, ranges, gardes, boite };
-    }, { exige: true }));
+    }, { exige: true, besoin: (e) => e.cles.reduce((d, k, i) => (k === null || veut.has(k) ? Math.min(d, i) : d), e.n) }));
   }
   /**
    * Reprend dans l'équipe un Pokémon rangé au PC : sa structure de boîte (136 octets) du PC, la fin de la structure d'équipe de la copie
@@ -482,7 +636,8 @@ export class MemoireRom extends MemoireEnsemble {
    * (absent : pas au PC ; pleine : l'équipe a 6 Pokémon ; sansCopie : pas de copie d'origine, ou le Pokémon a changé).
    */
   async sortirDuPc(cle, { copie = null } = {}) {
-    return this._enFile(() => this._surUnInstantSur((e) => this._sortirDuPcDans(e, cle, copie), { exige: true }));
+    if (this.pcRom()) return this._enFile(() => this._sortirViaRom(cle)); // (la ROM refait les statistiques du Pokémon : pas besoin de copie)
+    return this._enFile(() => this._surUnInstantSur((e) => this._sortirDuPcDans(e, cle, copie), { exige: true, besoin: (e) => e.n }));
   }
   /** Le corps de `sortirDuPc`, sur une image déjà choisie (`e` : l'équipe lue juste, l'émulateur arrêté). */
   async _sortirDuPcDans(e, cle, copie) {
@@ -490,7 +645,7 @@ export class MemoireRom extends MemoireEnsemble {
     if (!pc) return { ok: false, erreur: 'illisible' };
     const x = pc.trouver(cle);
     if (!x) return { ok: false, erreur: 'absent' };
-    if (e.pks.length >= 6) return { ok: false, erreur: 'pleine' };
+    if (e.n >= 6) return { ok: false, erreur: 'pleine' };
     if (!pkValide(copie)) return { ok: false, erreur: 'sansCopie' };
     const avant = decryptPK4(copie).data;
     if (!(u32(avant, PK.pid) === u32(decryptPK4(x.brut).data, PK.pid) && u32(avant, 0x10) === x.exp && u16(avant, PK.espece) === x.espece)) return { ok: false, erreur: 'sansCopie' };
@@ -504,13 +659,13 @@ export class MemoireRom extends MemoireEnsemble {
       await this.emu.writeChecked(this._adresseCase(pc.base, x.boite, x.case), x.brut);
       await this._ecrire32(pc.base + PC.debut + PC.drapeaux, pc.drapeaux);
     };
-    if (!(await this._poserEquipe(e.base, [...e.pks, mon], [...e.extras.slice(0, e.pks.length), null]))) return { ok: false, erreur: 'ecriture' };
+    if (!(await this._poserEquipe(e, [...e.pks, mon], [...e.extras.slice(0, e.n), null]))) return { ok: false, erreur: 'ecriture' };
     let ok = await this.emu.writeChecked(this._adresseCase(pc.base, x.boite, x.case), CASE_VIDE);
     if (ok && drapeaux !== pc.drapeaux) ok = await this._ecrire32(pc.base + PC.debut + PC.drapeaux, drapeaux);
     const relu = ok ? await this._relirePc() : null;
     if (!relu || relu.trouver(cle) || relu.drapeaux !== drapeaux) {
       await annuler();
-      await this._poserEquipe(e.base, e.pks, e.extras.slice(0, e.pks.length)); // (le Pokémon ne doit pas exister deux fois)
+      await this._poserEquipe(e, e.pks, e.extras.slice(0, e.n)); // (le Pokémon ne doit pas exister deux fois)
       return { ok: false, erreur: 'ecriture' };
     }
     return { ok: true, boite: x.boite, case: x.case };
@@ -521,26 +676,30 @@ export class MemoireRom extends MemoireEnsemble {
    * si le jeu ne se laisse pas écrire ; `revenu` : il est dans l'équipe (`dePc` : il en sort du PC) ; `auPc` : il est resté au PC (`boite`, de 0 à 29).
    */
   async ranimer(cle, { copie = null } = {}) {
+    if (this.pcRom()) return this._enFile(() => this._ranimerViaRom(cle));
     return this._enFile(async () => {
       if (!this.momentSur()) {
-        const e = this._equipeBrute();
-        if (e && !e.pks.some((p) => clePk(p) === cle)) return { ok: true, auPc: this.trouverAuPc(cle) !== null, boite: this.trouverAuPc(cle)?.boite }; // (pas dans l'équipe : rien à relever ici)
+        const e = this._equipeSouple();
+        if (e && !e.cles.includes(cle) && !e.cles.includes(null)) { // (pas dans l'équipe : rien à relever ici)
+          const place = this.trouverAuPc(cle);
+          return place ? { ok: true, auPc: true, boite: place.boite } : { ok: true };
+        }
         return { ok: false, erreur: 'unsafe' };
       }
       return this._surUnInstantSur(async (e) => {
-        const i = e.pks.findIndex((p) => clePk(p) === cle);
+        const i = e.cles.indexOf(cle);
         if (i < 0) {
           const place = this.trouverAuPc(cle);
           if (!place) return { ok: true }; // (ni dans l'équipe ni au PC : chez un ami, ou rien à faire)
-          if (!copie || e.pks.length >= 6 || !this.ecritureSure()) return { ok: true, auPc: true, boite: place.boite };
+          if (!copie || e.n >= 6 || !this.peutAvancer()) return { ok: true, auPc: true, boite: place.boite };
           const r = await this._sortirDuPcDans(e, cle, copie);
           return r.ok ? { ok: true, revenu: true, dePc: true, boite: place.boite } : { ok: true, auPc: true, boite: place.boite, raison: r.erreur };
         }
         const l = lirePk(e.pks[i]);
         const pks = e.pks.slice();
         pks[i] = appliquerEtatPk(pks[i], { pv: l.pvMax, statut: 0 });
-        return (await this._poserEquipe(e.base, pks, e.extras.slice(0, pks.length))) ? { ok: true, revenu: true } : { ok: false, erreur: 'ecriture' };
-      });
+        return (await this._poserEquipe(e, pks, e.extras.slice(0, pks.length))) ? { ok: true, revenu: true } : { ok: false, erreur: 'ecriture' };
+      }, { besoin: (e) => { const i = e.cles.findIndex((k) => k === cle || k === null); return i < 0 ? e.n : i; } });
     });
   }
 }

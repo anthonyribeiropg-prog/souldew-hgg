@@ -21,6 +21,26 @@ export function pkValide(pk) {
   return ArrayBuffer.isView(pk) && pk.length === PK_TAILLE && decryptPK4(pk).checksumOk;
 }
 
+/**
+ * La fin de la structure d'équipe (état, niveau, PV, statistiques : 100 octets chiffrés avec la personnalité) n'a PAS de somme de contrôle,
+ * et le jeu la déchiffre sur place (comme le reste) chaque fois qu'il relit le Pokémon : à une image donnée, elle peut être déjà en clair
+ * alors que la somme de contrôle du début se lit encore juste. Déchiffrée une fois de trop, elle donne des nombres au hasard : niveau, PV et
+ * statistiques ne sont plus plausibles (une chance sur un milliard qu'ils le restent). Mesuré dans l'hôte natif : sans ce contrôle, un
+ * Pokémon déplacé à cet instant gardait un niveau 116 et 40 648 PV.
+ */
+export function pkQueueJuste(pk) {
+  if (!ArrayBuffer.isView(pk) || pk.length !== PK_TAILLE) return false;
+  const { data } = decryptPK4(pk);
+  const niveau = data[PK.niveau];
+  const pv = u16(data, PK.pv);
+  const pvMax = u16(data, PK.pvMax);
+  if (niveau < 1 || niveau > 100 || pvMax > 2000 || pv > pvMax || u32(data, PK.statut) >= 0x2000) return false;
+  for (let o = 0x92; o <= 0x9a; o += 2) if (u16(data, o) > 2000) return false;
+  return true;
+}
+/** Le Pokémon d'équipe est-il à l'état de repos (début et fin lisibles) ? Faux quand le jeu est en train de le relire. */
+export const pkStable = (pk) => pkValide(pk) && pkQueueJuste(pk);
+
 /** La clé d'un Pokémon pour SoulDew (même forme que shared/live/parse.mjs : `pid-tid-sid`, pid sur 8 chiffres hexa). */
 export function clePk(pk) {
   const { data } = decryptPK4(pk);

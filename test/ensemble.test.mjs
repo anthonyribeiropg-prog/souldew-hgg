@@ -941,7 +941,8 @@ const CASE_VIDE = chiffrerPk(new Uint8Array(136));
  * Pokémon de l'équipe à chaque image, donc une image sur deux le Pokémon n°1 se lit « à moitié chiffré » (somme de contrôle
  * fausse), et ce qu'on écrit pendant ce temps-là l'abîme pour de bon. `step` avance d'une image (l'émulateur reste arrêté ensuite).
  */
-function ramPc({ fenetre = false, equipe = [], sure = true } = {}) {
+function ramPc({ fenetre = false, equipe = [], sure = true, indexFenetre = 1, toujours = false, queue = false, rom = false } = {}) {
+  const [z0, z1] = queue ? [150, 160] : [100, 110]; // l'octet abîmé : la fin de la structure (le début est alors encore juste) ou le début
   const r = ramFactice();
   const base = 0x02300000;
   const off = base - 0x02000000;
@@ -957,20 +958,20 @@ function ramPc({ fenetre = false, equipe = [], sure = true } = {}) {
     pks.forEach((_, i) => r.ram.set(extras?.[i] || [i + 1, i + 1, i + 1, i + 1, i + 1], off + Rom.EQUIPE.aprijus + 5 * i));
   };
   mets(equipe);
-  const j = { image: 0, ecritures: [], abimes: 0, enFenetre: () => fenetre && j.image % 2 === 1, pasDePause: false };
+  const j = { image: 0, ecritures: [], abimes: 0, enFenetre: () => fenetre && (toujours || j.image % 2 === 1), pasDePause: false };
   const lisBrut = r.emu.read;
   r.emu.read = (a, n) => {
     const b = lisBrut(a, n);
     // (le Pokémon n°1 de l'équipe vu à moitié chiffré : on le montre abîmé dans la fenêtre)
-    const debut = base + Rom.EQUIPE.premier + 236;
-    if (j.enFenetre() && a < debut + 236 && a + n > debut) for (let i = Math.max(a, debut + 100); i < Math.min(a + n, debut + 110); i++) b[i - a] ^= 0x5a;
+    const debut = base + Rom.EQUIPE.premier + 236 * indexFenetre;
+    if (j.enFenetre() && a < debut + 236 && a + n > debut) for (let i = Math.max(a, debut + z0); i < Math.min(a + n, debut + z1); i++) b[i - a] ^= 0x5a;
     return b;
   };
   r.emu.writeChecked = async (a, bytes) => {
     j.ecritures.push({ a, n: bytes.length, enFenetre: j.enFenetre() });
     r.ram.set(bytes, a - 0x02000000);
-    const debut = base + Rom.EQUIPE.premier + 236;
-    if (j.enFenetre() && a < debut + 236 && a + bytes.length > debut) { for (let i = 120; i < 130; i++) r.ram[debut - 0x02000000 + i] ^= 0x5a; j.abimes++; } // (la boucle du jeu rechiffre ce qu'on vient d'écrire)
+    const debut = base + Rom.EQUIPE.premier + 236 * indexFenetre;
+    if (j.enFenetre() && a < debut + 236 && a + bytes.length > debut) { for (let i = z0 + 20; i < z1 + 20; i++) r.ram[debut - 0x02000000 + i] ^= 0x5a; j.abimes++; } // (la boucle du jeu rechiffre ce qu'on vient d'écrire)
     return true;
   };
   r.emu.fresh = async () => true;
@@ -978,6 +979,66 @@ function ramPc({ fenetre = false, equipe = [], sure = true } = {}) {
     r.emu.step = async (n) => { j.image += n; j.enPause = true; return j.image; };
     r.emu.resume = () => { j.enPause = false; };
     r.emu.paused = () => !!j.enPause;
+  }
+  if (rom) {
+    // La ROM v3 : elle annonce sa capacité et exécute la commande du PC (zone 0x380) entre deux images, avec les fonctions du jeu.
+    r.u32(0x354, 1);
+    r.u32(0x28, 1); // (VAR_ENSEMBLE : le mode est choisi dans cette partie)
+    const ecrireOrig = r.emu.writeChecked;
+    const nombre = () => r.dv.getUint32(off + Rom.EQUIPE.nombre, true);
+    const slot = (b, c) => off + Rom.PC.debut + b * Rom.PC.tailleBoite + c * Rom.PC.pk;
+    const vide = (b, c) => r.ram.slice(slot(b, c), slot(b, c) + 136).every((v, i) => v === CASE_VIDE[i]);
+    r.copiesROM = new Map(); // (la ROM recalcule niveau et statistiques d'un Pokémon qui sort du PC : ici, depuis ce qu'elle a rangé)
+    r.emu.writeChecked = async (a, bytes) => {
+      const ok = await ecrireOrig(a, bytes);
+      if (a === Rom.ZONE + 0x380 && r.u32(0x380) !== r.u32(0x384)) {
+        const [op, boite, cs, masque] = r.ram.slice(r.z(0x388), r.z(0x388) + 4);
+        let n = 0, raison = 0;
+        const N = nombre();
+        const eq = (i) => off + Rom.EQUIPE.premier + i * 236;
+        const retire = (i) => { // Party_RemoveMon : décale les Pokémon ET les modificateurs d'Aprijus
+          for (let k = i; k < N - 1; k++) { r.ram.copyWithin(eq(k), eq(k + 1), eq(k + 1) + 236); r.ram.copyWithin(off + Rom.EQUIPE.aprijus + 5 * k, off + Rom.EQUIPE.aprijus + 5 * (k + 1), off + Rom.EQUIPE.aprijus + 5 * (k + 2)); }
+          r.ram.fill(0, eq(N - 1), eq(N - 1) + 236); r.ram.fill(0, off + Rom.EQUIPE.aprijus + 5 * (N - 1), off + Rom.EQUIPE.aprijus + 5 * N);
+          r.dv.setUint32(off + Rom.EQUIPE.nombre, N - 1, true);
+        };
+        if (r.u32(0x28) !== 1) raison = 5;
+        else if (r.u32(0x08) !== 1) raison = 1;
+        else if (op === 1) {
+          let m = masque & ((1 << N) - 1);
+          if (m === (1 << N) - 1) m &= m - 1;
+          const nb = [...Array(6).keys()].filter((i) => m & (1 << i)).length;
+          const libres = [];
+          for (let b = boite; b >= 0; b--) for (let c = 0; c < 30; c++) if (vide(b, c)) libres.push([b, c]);
+          if (!nb) raison = 3; else if (libres.length < nb) raison = 2;
+          else for (let i = 5; i >= 0; i--) if (m & (1 << i)) {
+            const [b, c] = libres.shift();
+            r.copiesROM.set(PK.clePk(r.ram.slice(eq(i), eq(i) + 236)), r.ram.slice(eq(i), eq(i) + 236));
+            r.ram.set(r.ram.slice(eq(i), eq(i) + 136), slot(b, c));
+            r.dv.setUint32(off + Rom.PC.debut + Rom.PC.drapeaux, (r.dv.getUint32(off + Rom.PC.debut + Rom.PC.drapeaux, true) | (1 << b)) >>> 0, true);
+            retire(i); n++;
+          }
+        } else if (op === 2) {
+          const brut = r.ram.slice(slot(boite, cs), slot(boite, cs) + 136);
+          if (N >= 6 || vide(boite, cs)) raison = 4;
+          else {
+            const complet = r.copiesROM.get(PK.clePk(Uint8Array.from([...brut, ...new Uint8Array(100)]).fill(0, 0, 0))) || null;
+            const orig = [...r.copiesROM.values()].find((x) => x.slice(0, 136).every((v, i) => (i === 4 || i === 5 ? true : v === brut[i])));
+            r.ram.set(PK.appliquerEtatPk(orig || complet, { pv: 9999, statut: 0 }), eq(N));
+            r.ram.fill(0, off + Rom.EQUIPE.aprijus + 5 * N, off + Rom.EQUIPE.aprijus + 5 * N + 5);
+            r.dv.setUint32(off + Rom.EQUIPE.nombre, N + 1, true);
+            r.ram.set(CASE_VIDE, slot(boite, cs));
+            r.dv.setUint32(off + Rom.PC.debut + Rom.PC.drapeaux, (r.dv.getUint32(off + Rom.PC.debut + Rom.PC.drapeaux, true) | (1 << boite)) >>> 0, true);
+            n = 1;
+          }
+        } else if (op === 3) {
+          for (let i = 0; i < N; i++) if (masque & (1 << i)) { r.ram.set(PK.appliquerEtatPk(r.ram.slice(eq(i), eq(i) + 236), { pv: 9999, statut: 0 }), eq(i)); n++; }
+          if (!n) raison = 3;
+        } else raison = 3;
+        r.ram[r.z(0x38c)] = raison ? 2 : 1; r.ram[r.z(0x38d)] = n; r.ram[r.z(0x38e)] = raison;
+        r.u32(0x384, r.u32(0x380));
+      }
+      return ok;
+    };
   }
   Object.assign(r, { mets, jeu: j, off, equipeEnRam: () => { const n = r.dv.getUint32(off + Rom.EQUIPE.nombre, true); return Array.from({ length: n }, (_, i) => r.ram.slice(off + Rom.EQUIPE.premier + i * 236, off + Rom.EQUIPE.premier + (i + 1) * 236)); },
     aprijus: (i) => [...r.ram.slice(off + Rom.EQUIPE.aprijus + 5 * i, off + Rom.EQUIPE.aprijus + 5 * i + 5)],
@@ -1075,8 +1136,8 @@ test('cimetière : l’équipe est relue par le jeu à chaque image – on n’�
   assert.equal(mn.ecritureSure(), false);
   assert.equal((await mn.rangerAuPc([CLES[1]])).erreur, 'pasdepause', 'sans pas à pas, le PC n’est jamais touché');
   assert.equal((await mn.sortirDuPc(CLES[1], { copie: MONS[1] })).erreur, 'pasdepause');
-  for (let depart = 0; depart < 2; depart++) {
-    const r = ramPc({ fenetre: true, equipe: MONS.slice(0, 5) });
+  for (const [depart, queue] of [[0, false], [1, false], [0, true], [1, true]]) { // (la fin de la structure, sans somme de contrôle, est abîmée par le jeu aussi)
+    const r = ramPc({ fenetre: true, queue, equipe: MONS.slice(0, 5) });
     r.jeu.image = depart; // une fois en fenêtre, une fois hors fenêtre au départ
     const m = Rom.creerMemoireRom(r.emu);
     const res = await m.rangerAuPc([CLES[0], CLES[2]]);
@@ -1086,9 +1147,10 @@ test('cimetière : l’équipe est relue par le jeu à chaque image – on n’�
     assert.equal(r.jeu.enPause, false, 'le jeu est relancé à la fin');
     assert.ok(r.equipeEnRam().every((p) => PK.pkValide(p)));
     r.jeu.image = 0; // (hors fenêtre pour relire)
+    assert.ok(r.equipeEnRam().every((p) => PK.pkStable(p)), 'ni le début ni la fin de chaque Pokémon n’est abîmé');
     assert.deepEqual(r.equipeEnRam().map((p) => PK.clePk(p)), [CLES[1], CLES[3], CLES[4]]);
     // le jeu que le joueur avait arrêté lui-même reste arrêté
-    const r2 = ramPc({ fenetre: true, equipe: MONS.slice(0, 3) });
+    const r2 = ramPc({ fenetre: true, queue, equipe: MONS.slice(0, 3) });
     r2.jeu.enPause = true;
     const m2 = Rom.creerMemoireRom(r2.emu);
     assert.equal((await m2.rangerAuPc([CLES[1]])).ok, true);
@@ -1133,6 +1195,90 @@ test('cimetière : le retour du PC dans l’équipe (Pacte) – copie d’origin
   assert.equal((await m2.sortirDuPc(cle, { copie: rg2.ranges[0].pk })).erreur, 'pleine');
   assert.deepEqual(await m2.ranimer(cle, { copie: rg2.ranges[0].pk }), { ok: true, auPc: true, boite: 17 });
   assert.notEqual(m2.trouverAuPc(cle), null, 'toujours au PC');
+});
+
+test('cimetière : on n’attend que les Pokémon qu’on touche – le premier, relu à chaque image, ne gêne pas quand on range le troisième', async () => {
+  // le Pokémon n°0 est « à moitié chiffré » à CHAQUE image (le cas de l'hôte natif : environ neuf images sur dix)
+  const r = ramPc({ fenetre: true, toujours: true, indexFenetre: 0, equipe: MONS.slice(0, 4) });
+  const m = Rom.creerMemoireRom(r.emu);
+  assert.deepEqual(m.lireEquipe(), [], 'rien ne se lit en entier');
+  // mais la clé du Pokémon n°0 est connue d'une lecture juste d'avant : on sait qu'il n'est pas de ceux qu'on range
+  r.jeu.image = 0;
+  const avant = r.photo();
+  const premier = m._equipeSouple(); // (une lecture « souple » : chaque Pokémon avec sa validité ; mémorise les clés des Pokémon lus juste)
+  assert.deepEqual(premier.valides, [false, true, true, true]);
+  assert.deepEqual(premier.cles, [null, CLES[1], CLES[2], CLES[3]]);
+  const res = await m.rangerAuPc([CLES[2]]);
+  assert.equal(res.erreur, 'illisible', 'le Pokémon n°0 est de clé inconnue : il pourrait être celui qu’on range, on ne devine pas');
+  assert.deepEqual(r.photo(), avant);
+  // une lecture juste d'avant (hors fenêtre) donne sa clé : la suite ne dépend plus de lui
+  r.jeu.image = 0; r.jeu.enFenetre = () => false;
+  assert.equal(m._equipeBrute().cles[0], CLES[0]);
+  r.jeu.enFenetre = () => true;
+  const res2 = await m.rangerAuPc([CLES[2]]);
+  assert.equal(res2.ok, true, 'le Pokémon n°0 reste à moitié chiffré à chaque image : on ne l’attend pas, on n’y touche pas');
+  assert.equal(r.jeu.abimes, 0);
+  assert.deepEqual(r.equipeEnRam().map((p) => PK.clePk(p)).filter((_, i) => i > 0), [CLES[1], CLES[3]]);
+  assert.deepEqual(r.jeu.ecritures.filter((e) => e.a >= r.base + Rom.EQUIPE.premier && e.a < r.base + Rom.EQUIPE.premier + 236).length, 0, 'aucune écriture dans le premier Pokémon');
+  // ranger le premier, lui, demande toute l'équipe lisible : jamais à une image où il est à moitié chiffré
+  const res3 = await m.rangerAuPc([CLES[0]]);
+  assert.equal(res3.erreur, 'illisible');
+  assert.equal(r.jeu.abimes, 0);
+});
+
+test('cimetière (ROM v3) : la ROM exécute la commande du PC entre deux images – rangement, reprise, soin, refus – sans écrire dans l’équipe', async () => {
+  const mort = mkPk({ pid: 0x50505050, tid: 9, sid: 9, espece: 25, niveau: 14, pv: 0, pvMax: 44, statut: 3 });
+  const cle = PK.clePk(mort);
+  const r = ramPc({ rom: true, sure: false, fenetre: true, toujours: true, indexFenetre: 1, equipe: [MONS[0], mort, MONS[2], MONS[3]] });
+  const m = Rom.creerMemoireRom(r.emu);
+  assert.equal(m.pcRom(), true);
+  assert.equal(m.peutAvancer(), false, 'pas de pas à pas : la ROM suffit');
+  assert.equal(m.ecritureSure(), true);
+  r.jeu.image = 0;
+  // la clé du Pokémon n°1 (à moitié chiffré à chaque image) vient d'une lecture juste d'avant
+  r.jeu.enFenetre = () => false;
+  assert.equal(m._equipeBrute().cles[1], cle);
+  r.jeu.enFenetre = () => true;
+  const res = await m.rangerAuPc([cle]);
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.ranges.map((x) => [x.cle, x.boite, x.case, x.espece]), [[cle, 17, 0, 25]]);
+  assert.equal(r.jeu.ecritures.filter((e) => e.a >= r.base + Rom.EQUIPE.premier && e.a < r.base + Rom.EQUIPE.aprijus + 30).length, 0, 'l’hôte n’écrit rien dans l’équipe : la ROM fait tout');
+  assert.equal(r.equipeEnRam().length, 3);
+  assert.equal(r.drapeaux(), 1 << 17);
+  assert.deepEqual(r.aprijus(1), [3, 3, 3, 3, 3], 'les Aprijus ont suivi (Party_RemoveMon)');
+  assert.deepEqual(r.aprijus(2), [4, 4, 4, 4, 4]);
+  // la reprise : sans copie d'origine, la ROM refait les statistiques
+  r.jeu.enFenetre = () => false;
+  const back = await m.ranimer(cle);
+  assert.deepEqual(back, { ok: true, revenu: true, dePc: true, boite: 17 });
+  assert.equal(r.equipeEnRam().length, 4);
+  assert.equal(PK.lirePk(r.equipeEnRam()[3]).pv > 0, true, 'soigné');
+  assert.equal(m.trouverAuPc(cle), null);
+  // soigner un Pokémon de l'équipe
+  r.mets([MONS[0], mkPk({ pid: 0x77, espece: 7, pv: 0, pvMax: 30, statut: 5 })]);
+  const k7 = PK.clePk(r.equipeEnRam()[1]);
+  assert.deepEqual(await m.ranimer(k7), { ok: true, revenu: true });
+  assert.equal(PK.lirePk(r.equipeEnRam()[1]).pv > 0, true);
+  // les refus de la ROM : pas libre, mode inactif, dernier, boîtes pleines, équipe pleine
+  r.u32(0x08, 4);
+  assert.equal((await m.rangerAuPc([k7])).erreur, 'unsafe');
+  r.u32(0x08, 1);
+  r.u32(0x28, 0);
+  assert.equal((await m.rangerAuPc([k7])).erreur, 'inactif');
+  r.u32(0x28, 1);
+  assert.deepEqual([(await m.rangerAuPc([PK.clePk(r.equipeEnRam()[0])]))].map((x) => [x.ok, x.erreur]), [[true, undefined]], 'deux Pokémon : on peut en ranger un');
+  assert.equal((await m.rangerAuPc([k7])).erreur, 'dernier', 'le dernier reste');
+  const pleine = ramPc({ rom: true, equipe: MONS.slice(0, 3) });
+  for (let b = 0; b <= 17; b++) for (let c = 0; c < 30; c++) pleine.pose(b, c, MONS[5]);
+  const mp = Rom.creerMemoireRom(pleine.emu);
+  const avantP = pleine.photo();
+  assert.equal((await mp.rangerAuPc([CLES[1]])).erreur, 'pleine');
+  assert.equal(pleine.equipeEnRam().length, 3);
+  assert.ok(avantP);
+  // la commande précédente sans réponse : on ne les empile pas
+  const bloque = ramPc({ rom: true, equipe: MONS.slice(0, 3) });
+  bloque.u32(0x380, 5); bloque.u32(0x384, 4);
+  assert.equal((await Rom.creerMemoireRom(bloque.emu).rangerAuPc([CLES[1]])).erreur, 'occupe');
 });
 
 // ---- le cimetière dans le concentrateur --------------------------------------------------------------------------------

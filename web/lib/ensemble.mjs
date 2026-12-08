@@ -414,7 +414,7 @@ export class EnsembleHub {
     try {
       r = await this.mem.rangerAuPc(cles, { boite: ENS.cimetiere.boite });
       if (r?.ok) {
-        for (const x of r.ranges) this.doc?.set(`ens:pc:${x.cle}`, { pk: pkEnBase64(x.pk), at: Date.now() }); // (la copie d'origine : pour le retour du Pacte)
+        for (const x of r.ranges) if (x.pk) this.doc?.set(`ens:pc:${x.cle}`, { pk: pkEnBase64(x.pk), at: Date.now() }); // (la copie d'origine : le retour du Pacte en a besoin sans la ROM v3)
         c.dernier = { at: this.now(), boite: (r.boite ?? ENS.cimetiere.boite) + 1, ranges: r.ranges.map((x) => ({ cle: x.cle, espece: x.espece, niveau: x.niveau, boite: x.boite + 1 })), gardes: r.gardes || [] };
         c.erreur = null;
         c.echec = '';
